@@ -117,12 +117,42 @@ pub struct Plan {
 }
 
 impl Plan {
+    /// For a refresh.
     pub fn new(config: &Config) -> Self {
+        let mut wanted = Vec::new();
+        for (_, template) in config.templates() {
+            for name in placeholder_names(template) {
+                if name.contains('|') {
+                    wanted.push(name);
+                }
+            }
+        }
+        let rules = sorting::rules(&config.sorting_rules).0;
+        Self::build(config, config.whens(), rules, wanted)
+    }
+
+    /// For chat and the join and quit messages, whose values are all asked for by name so
+    /// that each can be checked before it goes into the line.
+    pub fn chat(config: &Config) -> Self {
+        let wanted = config
+            .chat_templates()
+            .into_iter()
+            .flat_map(|(_, template)| placeholder_names(template))
+            .filter(|name| !matches!(name.as_str(), "message" | "scope"))
+            .collect();
+        Self::build(config, config.chat_whens(), Vec::new(), wanted)
+    }
+
+    fn build(
+        config: &Config,
+        whens: Vec<(String, &When)>,
+        sorting: Vec<sorting::Rule>,
+        mut wanted: Vec<String>,
+    ) -> Self {
         let mut plan = Self {
-            sorting: sorting::rules(&config.sorting_rules).0,
+            sorting,
             ..Self::default()
         };
-        let mut wanted: Vec<String> = Vec::new();
         for condition in config.conditions.values() {
             for expression in &condition.conditions {
                 plan.nodes.extend(expression.node());
@@ -131,7 +161,7 @@ impl Plan {
                 }
             }
         }
-        for (_, when) in config.whens() {
+        for (_, when) in whens {
             for text in &when.0 {
                 match read(config, text).0 {
                     Test::Expression(expression) => {
@@ -146,13 +176,6 @@ impl Plan {
         for rule in &plan.sorting {
             plan.nodes.extend(rule.nodes().iter().cloned());
             wanted.extend(rule.placeholder().map(str::to_string));
-        }
-        for (_, template) in config.templates() {
-            for name in placeholder_names(template) {
-                if name.contains('|') {
-                    wanted.push(name);
-                }
-            }
         }
         wanted.extend(config.placeholder_replacements.0.keys().cloned());
 

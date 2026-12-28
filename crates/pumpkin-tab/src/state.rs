@@ -38,7 +38,7 @@ use crate::{
 };
 
 /// The configuration and what was worked out from it, shared and never mutated in place.
-static CONFIG: Mutex<Option<(Arc<Config>, Arc<Plan>)>> = Mutex::new(None);
+static CONFIG: Mutex<Option<Snapshot>> = Mutex::new(None);
 /// The repeating refresh, so it can be cancelled.
 static REFRESH: Mutex<Refresh> = Mutex::new(Refresh::IDLE);
 /// The action bar's own loop.
@@ -93,6 +93,8 @@ pub struct Snapshot {
     pub config: Arc<Config>,
     /// What has to be asked for before anything is rendered.
     pub plan: Arc<Plan>,
+    /// The same for chat, which happens between refreshes.
+    pub chat: Arc<Plan>,
     /// The clock animations read, so a reload does not restart them.
     pub clock: Clock,
 }
@@ -115,8 +117,12 @@ pub fn clock() -> Clock {
 pub async fn install(config: Config) {
     remove_bars().await;
     recover(SENT.lock()).clear();
-    let plan = Plan::new(&config);
-    *recover(CONFIG.lock()) = Some((Arc::new(config), Arc::new(plan)));
+    *recover(CONFIG.lock()) = Some(Snapshot {
+        plan: Arc::new(Plan::new(&config)),
+        chat: Arc::new(Plan::chat(&config)),
+        config: Arc::new(config),
+        clock: clock(),
+    });
 }
 
 async fn remove_bars() {
@@ -127,12 +133,7 @@ async fn remove_bars() {
 
 /// A copy of the configuration, or [`None`] before the plugin has loaded.
 pub fn snapshot() -> Option<Snapshot> {
-    let (config, plan) = recover(CONFIG.lock()).clone()?;
-    Some(Snapshot {
-        config,
-        plan,
-        clock: clock(),
-    })
+    recover(CONFIG.lock()).clone()
 }
 
 /// Which refresh task is live, and the bookkeeping that keeps it that way.

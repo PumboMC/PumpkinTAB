@@ -26,7 +26,7 @@ use pumpkin_plugin_api::{
 };
 
 use crate::{
-    SHOW, TOGGLE, USE, condition, pie,
+    SHOW, TOGGLE, USE, chat, condition, pie,
     players::{self, Feature},
     render::{self, View},
     state, tab, text,
@@ -58,6 +58,12 @@ pub fn command() -> Command {
         CommandNode::literal("parse").then(
             CommandNode::argument("player", single_word())
                 .then(CommandNode::argument("text", greedy()).execute(Parse)),
+        ),
+    )
+    .then(
+        CommandNode::literal("chat").then(
+            CommandNode::argument("player", single_word())
+                .then(CommandNode::argument("message", greedy()).execute(ChatPreview)),
         ),
     )
     .then(
@@ -533,6 +539,41 @@ impl CommandHandler for Parse {
     }
 }
 
+/// `/tab chat <player> <message>`
+///
+/// The line that player would send, shown only to whoever runs the command.
+struct ChatPreview;
+
+impl CommandHandler for ChatPreview {
+    async fn handle(
+        &self,
+        sender: CommandSender,
+        server: Server,
+        args: ConsumedArgs,
+    ) -> Result<i32, CommandError> {
+        if !allowed(&sender, USE).await {
+            return Ok(1);
+        }
+        let Some(snapshot) = state::snapshot() else {
+            return soft_error(&sender, "PumpkinTAB has no state.");
+        };
+        let (Some(name), Some(message)) = (word(&args, "player"), word(&args, "message")) else {
+            return soft_error(&sender, "name a player and give a message");
+        };
+        let Some(player) = server.get_player_by_name(&name) else {
+            return soft_error(&sender, format!("{name} is not online."));
+        };
+        if !snapshot.config.chat.enabled {
+            return soft_error(
+                &sender,
+                "chat.enabled is false, so the server writes chat itself.",
+            );
+        }
+        sender.send_message(chat::preview(&server, &snapshot, &player, &message).await);
+        Ok(0)
+    }
+}
+
 /// `/tab info`
 struct Info;
 
@@ -596,6 +637,7 @@ impl CommandHandler for Info {
                 config.action_bar.enabled,
                 config.action_bar.designs.len(),
             ),
+            ("chat", config.chat.enabled, config.chat.designs.len()),
             ("belowname", config.belowname.enabled, 0),
             (
                 "playerlist-objective",

@@ -127,8 +127,8 @@ scoreboard:
 # ---------------------------------------------------------------------------------
 # Everything below is off, or changes nothing, until you edit it.
 #
-# `designs:` works in header-footer, tab-list, scoreboard, bossbar, name-tags and
-# action-bar. It is a list, the first entry whose condition holds is used, and what
+# `designs:` works in header-footer, tab-list, scoreboard, bossbar, name-tags,
+# action-bar and chat. It is a list, the first entry whose condition holds is used, and what
 # an entry leaves out comes from the section itself:
 #
 #   scoreboard:
@@ -213,6 +213,44 @@ time:
   offset: '+00:00'
   time-format: 'HH:mm:ss'
   date-format: 'yyyy-MM-dd'
+
+# Chat. While this is off the server writes chat itself. An entry in `designs:` can
+# change format, name-hover and name-click.
+chat:
+  enabled: false
+  # %message% is what was written, %scope% the tag from `local`. The rest is resolved for
+  # the sender. Players' own colours need PumpkinTAB:chat.color, chat.format, chat.hex.
+  format: '%perm_prefix%%player%&7: &f%message%'
+  # Shown over the name, one entry per line. [] shows nothing.
+  name-hover:
+    - '&7Click to message &f%player%'
+  # suggest_command run_command open_url copy_to_clipboard, or '' for nothing.
+  name-click: 'suggest_command:/msg %player% '
+  # true: a message only reaches the sender's world.
+  per-world: false
+  # Sent back when a local or per-world message reached nobody. '' sends nothing.
+  nobody-heard: '&7Nobody heard you.'
+  local:
+    # Blocks a message carries. 0 is off, and everybody reads everything.
+    radius: 0
+    # A message that starts with this reaches everybody anyway.
+    global-prefix: '!'
+    local-tag: ''
+    global-tag: ''
+  links:
+    enabled: true
+    format: '<underlined>%link%'
+  # Only the player who is named sees the highlight and hears the sound.
+  mentions:
+    enabled: true
+    format: '<yellow>%mention%'
+    sound: 'minecraft:entity.experience_orb.pickup'
+  designs: []
+
+# '' keeps the server's own message. Works with chat off.
+join-quit:
+  join: ''
+  quit: ''
 
 # true: entries in `conditions:` can read PumpkinPIE placeholders too.
 conditions-use-pie: false

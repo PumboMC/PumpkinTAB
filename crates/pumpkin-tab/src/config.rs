@@ -22,8 +22,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::{Deserialize, Serialize};
 
 use crate::sections::{
-    ActionBar, BossBarDesign, COLLISIONS, Entries, FormatDesign, HeaderFooterDesign, Lenient,
-    NameTags, Objective, PingColors, Replacements, ScoreboardDesign, Time, VISIBILITIES, When,
+    ActionBar, BossBarDesign, CLICK_ACTIONS, COLLISIONS, Chat, Entries, FormatDesign,
+    HeaderFooterDesign, JoinQuit, Lenient, NameTags, Objective, PingColors, Replacements,
+    ScoreboardDesign, Time, VISIBILITIES, When,
 };
 
 /// The file name inside the plugin's data folder.
@@ -1075,6 +1076,12 @@ pub struct Config {
     /// The colours behind `%pingcolor%`.
     pub ping_colors: Lenient<PingColors>,
 
+    /// Chat, when this plugin writes it.
+    pub chat: Lenient<Chat>,
+
+    /// The messages for joining and leaving.
+    pub join_quit: Lenient<JoinQuit>,
+
     /// Whether every `conditions:` entry can read PumpkinPIE's placeholders.
     ///
     /// Off, because that costs a second message per refresh, and an older config's
@@ -1107,6 +1114,8 @@ impl Default for Config {
             action_bar: Lenient::default(),
             placeholder_replacements: Lenient::default(),
             ping_colors: Lenient::default(),
+            chat: Lenient::default(),
+            join_quit: Lenient::default(),
             conditions_use_pie: Lenient::default(),
         }
     }
@@ -1240,6 +1249,44 @@ impl Config {
         out
     }
 
+    /// As [`Self::templates`], for chat and the join and quit messages.
+    pub fn chat_templates(&self) -> Vec<(String, &str)> {
+        let mut out: Vec<(String, &str)> = vec![
+            ("join-quit.join".to_string(), &self.join_quit.join),
+            ("join-quit.quit".to_string(), &self.join_quit.quit),
+        ];
+        if !self.chat.enabled {
+            return out;
+        }
+        let chat = &self.chat;
+        out.push(("chat.format".to_string(), &chat.format));
+        out.push(("chat.name-click".to_string(), &chat.name_click));
+        for line in &chat.name_hover {
+            out.push(("chat.name-hover".to_string(), line));
+        }
+        for design in chat.designs.iter() {
+            let where_ = design_name("chat", &design.name);
+            for text in design
+                .format
+                .iter()
+                .chain(&design.name_click)
+                .chain(design.name_hover.iter().flatten())
+            {
+                out.push((where_.clone(), text));
+            }
+        }
+        out
+    }
+
+    /// As [`Self::whens`], for chat.
+    pub fn chat_whens(&self) -> Vec<(String, &When)> {
+        self.chat
+            .designs
+            .iter()
+            .map(|design| (design_name("chat", &design.name), &design.condition))
+            .collect()
+    }
+
     fn objectives(&self) -> [(&'static str, &Objective); 2] {
         [
             ("belowname", &self.belowname),
@@ -1295,6 +1342,8 @@ impl Config {
                 &self.placeholder_replacements.problem,
             ),
             ("ping-colors", &self.ping_colors.problem),
+            ("chat", &self.chat.problem),
+            ("join-quit", &self.join_quit.problem),
             ("conditions-use-pie", &self.conditions_use_pie.problem),
         ] {
             if let Some(problem) = problem {
@@ -1312,13 +1361,14 @@ impl Config {
             ("bossbar.designs", &self.bossbar.designs.problems),
             ("name-tags.designs", &self.name_tags.designs.problems),
             ("action-bar.designs", &self.action_bar.designs.problems),
+            ("chat.designs", &self.chat.designs.problems),
         ] {
             problems.extend(found.iter().map(|problem| format!("{section}: {problem}")));
         }
         for problem in crate::sorting::rules(&self.sorting_rules).1 {
             problems.push(format!("sorting-rules: {problem}"));
         }
-        for (where_, when) in self.whens() {
+        for (where_, when) in self.whens().into_iter().chain(self.chat_whens()) {
             for problem in crate::condition::problems(self, when) {
                 problems.push(format!("{where_}: {problem}"));
             }
@@ -1390,6 +1440,38 @@ impl Config {
                 ));
             }
         }
+        if self.chat.enabled {
+            let chat = &self.chat;
+            let main = (
+                "chat".to_string(),
+                Some(&chat.format),
+                Some(&chat.name_click),
+            );
+            let designs = chat.designs.iter().map(|design| {
+                (
+                    design_name("chat", &design.name),
+                    design.format.as_ref(),
+                    design.name_click.as_ref(),
+                )
+            });
+            for (where_, format, click) in std::iter::once(main).chain(designs) {
+                if format.is_some_and(|format| !format.contains("%message%")) {
+                    problems.push(format!(
+                        "{where_}: format has no %message%, so nobody sees what was written"
+                    ));
+                }
+                let Some(click) = click.filter(|click| !click.is_empty()) else {
+                    continue;
+                };
+                let action = click.split_once(':').map_or("", |(action, _)| action);
+                if !CLICK_ACTIONS.contains(&action) {
+                    problems.push(format!(
+                        "{where_}: name-click is '{click}'; expected {}, then ':' and the value",
+                        CLICK_ACTIONS.join(", ")
+                    ));
+                }
+            }
+        }
         if self.action_bar.enabled && self.action_bar.interval_ticks != self.action_bar.ticks() {
             problems.push(format!(
                 "action-bar.interval-ticks is {}, changed to {}: slower than {} and the text \
@@ -1439,7 +1521,7 @@ impl Config {
         // Every template, checked for a tag that does not exist. Cheap, and it
         // catches the one mistake that is otherwise invisible: a colour spelled
         // slightly wrong is left on screen as literal `<gray8>`.
-        for (where_, template) in self.templates() {
+        for (where_, template) in self.templates().into_iter().chain(self.chat_templates()) {
             for tag in crate::text::unknown_tags(template) {
                 problems.push(format!(
                     "{where_}: '<{tag}>' is not a tag, so it shows as text"
@@ -1451,7 +1533,7 @@ impl Config {
         // reference that is invisible in game: the placeholder is left on screen
         // looking exactly like any other mistyped name, and the section that would
         // explain it may be several hundred lines further down the file.
-        for (where_, template) in self.templates() {
+        for (where_, template) in self.templates().into_iter().chain(self.chat_templates()) {
             for name in crate::render::placeholder_names(template) {
                 let Some(wanted) = name.strip_prefix(crate::render::CONDITION_PREFIX) else {
                     continue;

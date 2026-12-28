@@ -116,6 +116,8 @@ mod bedrock;
 pub mod board;
 /// The boss bars.
 pub mod bossbar;
+/// Chat formats, and the join and quit messages.
+pub mod chat;
 /// Command registration and the handlers behind it.
 pub mod commands;
 /// Which design a player gets.
@@ -162,13 +164,30 @@ pub const TOGGLE: &str = "PumpkinTAB:toggle";
 /// Picking a scoreboard design by name.
 pub const SHOW: &str = "PumpkinTAB:scoreboard.show";
 
+/// `&c` and `<red>` in one's own chat messages.
+pub const CHAT_COLOR: &str = "PumpkinTAB:chat.color";
+
+/// Bold, italic and the other styles in one's own chat messages.
+pub const CHAT_FORMAT: &str = "PumpkinTAB:chat.format";
+
+/// Hex colours, gradients and rainbows in one's own chat messages.
+pub const CHAT_HEX: &str = "PumpkinTAB:chat.hex";
+
 /// Every node this plugin registers.
 ///
 /// Spelled as a literal because `concat!` needs a literal rather than a const, so
 /// it cannot be derived from [`PLUGIN`]. The test below is what ties the two
 /// together, and it is why renaming the plugin cannot leave a node stranded in
 /// the old namespace.
-pub const COMMAND_NODES: [&str; 4] = [COMMAND, USE, TOGGLE, SHOW];
+pub const COMMAND_NODES: [&str; 7] = [
+    COMMAND,
+    USE,
+    TOGGLE,
+    SHOW,
+    CHAT_COLOR,
+    CHAT_FORMAT,
+    CHAT_HEX,
+];
 
 /// The provider's plugin name, and so its IPC address.
 ///
@@ -202,6 +221,7 @@ pub async fn reload() -> Option<(bool, Vec<String>)> {
         let (refresh, action_bar) = loop_ticks(&loaded.config);
         state::install(loaded.config).await;
         restart_refresh(refresh, action_bar);
+        chat::listen();
         return Some((true, Vec::new()));
     };
     Some((false, vec![format!("{}: {problem}", config::CONFIG_FILE)]))
@@ -361,6 +381,7 @@ impl Plugin for PumpkinTAB {
         // leave is not, because nothing needs to be in place afterwards.
         context.register_event_handler::<PlayerJoinEvent, _>(OnJoin, EventPriority::Normal, true);
         context.register_event_handler::<PlayerLeaveEvent, _>(OnLeave, EventPriority::Low, false);
+        context.register_event_handler::<PlayerLeaveEvent, _>(OnQuit, EventPriority::Normal, true);
 
         // The refresh loop. Twenty ticks is one second and is the floor the config
         // can ask for; every setter here broadcasts to the world, so a faster
@@ -374,6 +395,10 @@ impl Plugin for PumpkinTAB {
              written.",
             env!("CARGO_PKG_VERSION")
         );
+
+        // Ticks start once every plugin has loaded. See `chat` for why it has to wait.
+        chat::keep(context);
+        pumpkin_plugin_api::scheduler::schedule_delayed_task(1, |_| async { chat::listen() });
         Ok(())
     }
 
@@ -412,6 +437,21 @@ fn register_nodes(context: &Context) -> usize {
         (
             SHOW,
             "Allows picking a scoreboard design with /tab scoreboard show.",
+            operator_default(),
+        ),
+        (
+            CHAT_COLOR,
+            "Allows the sixteen colours in one's own chat messages.",
+            operator_default(),
+        ),
+        (
+            CHAT_FORMAT,
+            "Allows bold, italic and other styles in one's own chat messages.",
+            operator_default(),
+        ),
+        (
+            CHAT_HEX,
+            "Allows hex colours and gradients in one's own chat messages.",
             operator_default(),
         ),
     ]
@@ -468,13 +508,17 @@ fn operator_default() -> PermissionDefault {
 struct OnJoin;
 
 impl pumpkin_plugin_api::EventHandler<PlayerJoinEvent> for OnJoin {
-    async fn handle(&self, server: Server, event: EventRef<'_, PlayerJoinEvent>) {
-        let Ok(event) = event.get() else { return };
+    async fn handle(&self, server: Server, joining: EventRef<'_, PlayerJoinEvent>) {
+        let Ok(event) = joining.get() else { return };
         let _update = state::UPDATE.lock().await;
         state::forget_player(&event.player.get_name());
         tab::drop_stale_bar_member(&server, &event.player).await;
         if let Some(snapshot) = state::snapshot() {
             tab::apply_player(&server, &snapshot, &event.player).await;
+            let format = &snapshot.config.join_quit.join;
+            if let Some(message) = chat::announce(&server, &snapshot, &event.player, format).await {
+                let _ = joining.update(|event| event.join_message = message);
+            }
         }
         // Everybody else has to see the newcomer's name tag and place in the list, and
         // the newcomer everybody's. Soon rather than now: they are not in the player
@@ -492,6 +536,25 @@ impl pumpkin_plugin_api::EventHandler<PlayerLeaveEvent> for OnLeave {
         let _update = state::UPDATE.lock().await;
         bedrock::clear(&event.player);
         state::forget_player(&event.player.get_name());
+    }
+}
+
+/// Writes the quit message, which only a blocking handler can.
+struct OnQuit;
+
+impl pumpkin_plugin_api::EventHandler<PlayerLeaveEvent> for OnQuit {
+    async fn handle(&self, server: Server, leaving: EventRef<'_, PlayerLeaveEvent>) {
+        let Some(snapshot) = state::snapshot() else {
+            return;
+        };
+        let format = &snapshot.config.join_quit.quit;
+        if format.is_empty() {
+            return;
+        }
+        let Ok(event) = leaving.get() else { return };
+        if let Some(message) = chat::announce(&server, &snapshot, &event.player, format).await {
+            let _ = leaving.update(|event| event.leave_message = message);
+        }
     }
 }
 

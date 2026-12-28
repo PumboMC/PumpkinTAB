@@ -233,6 +233,131 @@ impl ActionBar {
     }
 }
 
+/// How chat is written, when this plugin sends it instead of the server.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "kebab-case", deny_unknown_fields)]
+pub struct Chat {
+    pub enabled: bool,
+    pub format: String,
+    /// Shown over the sender's name, one entry per line. Empty shows nothing.
+    pub name_hover: Vec<String>,
+    /// `action:value` for a click on the sender's name. Empty does nothing.
+    pub name_click: String,
+    /// Whether a message only reaches the sender's world.
+    pub per_world: bool,
+    /// Told to a sender whose local or per-world message reached nobody.
+    pub nobody_heard: String,
+    pub local: LocalChat,
+    pub links: Links,
+    pub mentions: Mentions,
+    pub designs: Entries<ChatDesign>,
+}
+
+impl Default for Chat {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            format: "%perm_prefix%%player%&7: &f%message%".to_string(),
+            name_hover: Vec::new(),
+            name_click: String::new(),
+            per_world: false,
+            nobody_heard: "&7Nobody heard you.".to_string(),
+            local: LocalChat::default(),
+            links: Links::default(),
+            mentions: Mentions::default(),
+            designs: Entries::default(),
+        }
+    }
+}
+
+/// What a click on a name can do, as `name-click` spells it.
+pub const CLICK_ACTIONS: [&str; 4] = [
+    "suggest_command",
+    "run_command",
+    "open_url",
+    "copy_to_clipboard",
+];
+
+/// Chat that only reaches players nearby.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "kebab-case", deny_unknown_fields)]
+pub struct LocalChat {
+    /// In blocks. 0 is off.
+    pub radius: f64,
+    /// What a message starts with to reach everybody anyway.
+    pub global_prefix: String,
+    /// What `%scope%` shows for each kind of message.
+    pub local_tag: String,
+    pub global_tag: String,
+}
+
+impl Default for LocalChat {
+    fn default() -> Self {
+        Self {
+            radius: 0.0,
+            global_prefix: "!".to_string(),
+            local_tag: String::new(),
+            global_tag: String::new(),
+        }
+    }
+}
+
+/// Clickable web addresses in chat.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "kebab-case", deny_unknown_fields)]
+pub struct Links {
+    pub enabled: bool,
+    pub format: String,
+}
+
+impl Default for Links {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            format: "<underlined>%link%".to_string(),
+        }
+    }
+}
+
+/// Highlighting a player's own name for them.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "kebab-case", deny_unknown_fields)]
+pub struct Mentions {
+    pub enabled: bool,
+    pub format: String,
+    /// Empty plays nothing.
+    pub sound: String,
+}
+
+impl Default for Mentions {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            format: "<yellow>%mention%".to_string(),
+            sound: "minecraft:entity.experience_orb.pickup".to_string(),
+        }
+    }
+}
+
+/// A chat format for some players. A part left out comes from the main one.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "kebab-case", deny_unknown_fields)]
+pub struct ChatDesign {
+    pub name: String,
+    pub condition: When,
+    pub format: Option<String>,
+    pub name_hover: Option<Vec<String>>,
+    pub name_click: Option<String>,
+}
+
+/// The messages for joining and leaving. An empty one stays the server's own.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "kebab-case", deny_unknown_fields)]
+pub struct JoinQuit {
+    pub join: String,
+    pub quit: String,
+}
+
 /// Whether `world` is in a `disabled-worlds` list.
 pub fn listed(worlds: &[String], world: &str) -> bool {
     worlds.iter().any(|name| name.eq_ignore_ascii_case(world))

@@ -679,6 +679,8 @@ struct Frame {
     style: Style,
     runs: Vec<Run>,
     node: bool,
+    /// Opened by [`group`], so a tag inside cannot close it.
+    group: bool,
 }
 
 /// What one tag does to the style stack.
@@ -753,6 +755,7 @@ pub fn tree(template: &str) -> Vec<Run> {
         style: Style::default(),
         runs: Vec::new(),
         node: false,
+        group: false,
     }];
     let mut pending = String::new();
     let mut index = 0;
@@ -775,6 +778,7 @@ pub fn tree(template: &str) -> Vec<Run> {
                         style,
                         runs: Vec::new(),
                         node,
+                        group: false,
                     });
                 }
                 Effect::Reset => {
@@ -784,9 +788,38 @@ pub fn tree(template: &str) -> Vec<Run> {
                 }
                 // A closing tag with nothing open consumes itself and does
                 // nothing, which is what a stray `</bold>` has always done.
-                Effect::Pop => close_frame(&mut frames),
+                Effect::Pop => {
+                    if !frames.last().is_some_and(|frame| frame.group) {
+                        close_frame(&mut frames);
+                    }
+                }
             }
             index = tag.end;
+            continue;
+        }
+
+        if ch == GROUP_OPEN {
+            push_text(&mut pending, &mut frames);
+            let style = frames.last().map(|frame| frame.style.clone());
+            frames.push(Frame {
+                style: style.unwrap_or_default(),
+                runs: Vec::new(),
+                node: false,
+                group: true,
+            });
+            index += ch.len_utf8();
+            continue;
+        }
+        if ch == GROUP_CLOSE {
+            push_text(&mut pending, &mut frames);
+            while frames.len() > 1 {
+                let group = frames.last().is_some_and(|frame| frame.group);
+                close_frame(&mut frames);
+                if group {
+                    break;
+                }
+            }
+            index += ch.len_utf8();
             continue;
         }
 
@@ -841,7 +874,7 @@ fn push_text(pending: &mut String, frames: &mut [Frame]) {
     if pending.is_empty() {
         return;
     }
-    let text = std::mem::take(pending);
+    let text = unmark(&std::mem::take(pending));
     let Some(frame) = frames.last_mut() else {
         return;
     };
@@ -1087,18 +1120,18 @@ fn click_action(name: &str, argument: Option<&str>) -> Option<Click> {
         return None;
     }
     let (action, payload) = argument?.split_once(':')?;
-    let payload = unquote(payload);
+    let payload = unmark(unquote(payload));
     if payload.is_empty() {
         return None;
     }
     Some(if is_any(action, &["open_url"]) {
-        Click::OpenUrl(payload.to_string())
+        Click::OpenUrl(payload)
     } else if is_any(action, &["run_command"]) {
-        Click::RunCommand(payload.to_string())
+        Click::RunCommand(payload)
     } else if is_any(action, &["suggest_command"]) {
-        Click::SuggestCommand(payload.to_string())
+        Click::SuggestCommand(payload)
     } else if is_any(action, &["copy_to_clipboard"]) {
-        Click::CopyToClipboard(payload.to_string())
+        Click::CopyToClipboard(payload)
     } else {
         return None;
     })
@@ -1115,7 +1148,180 @@ fn hover_template(name: &str, argument: Option<&str>) -> Option<String> {
         return None;
     }
     let (action, payload) = argument?.split_once(':')?;
-    is_any(action, &["show_text"]).then(|| unquote(payload).to_string())
+    is_any(action, &["show_text"]).then(|| unmark_nested(unquote(payload)))
+}
+
+// ---------------------------------------------------------------------------
+// Text that did not come from the configuration
+// ---------------------------------------------------------------------------
+
+/// The characters that mean something to a template.
+const SPECIAL: [char; 6] = ['<', '>', '&', '%', '"', '\''];
+
+/// Stands for the first of [`SPECIAL`], and the ones after it for the rest.
+///
+/// Unicode noncharacters, which no text has a use for. [`literal`] swaps the special
+/// characters for these and [`tree`] swaps them back once it has read the tags, so
+/// nothing in between can take them for anything but text.
+const MARK: u32 = 0xfdd0;
+const GROUP_OPEN: char = '\u{fde0}';
+const GROUP_CLOSE: char = '\u{fde1}';
+/// Quotes and line breaks inside a tag's argument.
+const NESTED: [(char, char); 3] = [('"', '\u{fde2}'), ('\'', '\u{fde3}'), ('\n', '\u{fde4}')];
+
+fn is_mark(ch: char) -> bool {
+    ('\u{fdd0}'..='\u{fdef}').contains(&ch)
+}
+
+fn push_literal(out: &mut String, ch: char) {
+    if let Some(index) = SPECIAL.iter().position(|special| *special == ch) {
+        out.extend(char::from_u32(MARK + index as u32));
+    } else if !ch.is_control() && ch != '\u{a7}' && !is_mark(ch) {
+        out.push(ch);
+    }
+}
+
+/// `text` as something a template shows exactly as it is.
+///
+/// Control characters and section signs, which a client acts on by itself, are dropped.
+pub fn literal(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for ch in text.chars() {
+        push_literal(&mut out, ch);
+    }
+    out
+}
+
+/// Undoes [`literal`], once nothing will read the text as a template again.
+fn unmark(text: &str) -> String {
+    text.chars()
+        .filter_map(|ch| {
+            if !is_mark(ch) {
+                return Some(ch);
+            }
+            let index = (ch as u32 - MARK) as usize;
+            SPECIAL.get(index).copied().or_else(|| {
+                NESTED
+                    .iter()
+                    .find(|(_, mark)| *mark == ch)
+                    .map(|(plain, _)| *plain)
+            })
+        })
+        .collect()
+}
+
+/// `text` as it has to be written inside a quoted argument.
+pub fn nested(text: &str) -> String {
+    NESTED.iter().fold(text.to_string(), |text, (plain, mark)| {
+        text.replace(*plain, &mark.to_string())
+    })
+}
+
+fn unmark_nested(text: &str) -> String {
+    NESTED.iter().fold(text.to_string(), |text, (plain, mark)| {
+        text.replace(*mark, &plain.to_string())
+    })
+}
+
+/// `template` with its styles kept to itself: nothing it opens stays open after it, and
+/// it cannot close or reset what was open before it.
+pub fn group(template: &str) -> String {
+    format!("{GROUP_OPEN}{template}{GROUP_CLOSE}")
+}
+
+/// Which styles somebody may use in what they write.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Allowed {
+    /// The sixteen named colours.
+    pub colours: bool,
+    /// Bold, italic and the rest.
+    pub formats: bool,
+    /// Hex colours, gradients and rainbows.
+    pub hex: bool,
+}
+
+impl Allowed {
+    pub const ALL: Self = Self {
+        colours: true,
+        formats: true,
+        hex: true,
+    };
+
+    fn any(self) -> bool {
+        self.colours || self.formats || self.hex
+    }
+
+    fn tag(self, tag: &Tag<'_>) -> bool {
+        match effect(tag) {
+            Some(Effect::Reset) => self.any(),
+            Some(Effect::Pop) => self.any() && !is_interactive(tag),
+            Some(Effect::Push(change)) => match change {
+                Change::Colour(Colour::Rgb(..)) | Change::Gradient(_) | Change::Rainbow => self.hex,
+                Change::Colour(_) => self.colours,
+                Change::Flag(..) => self.formats,
+                Change::Click(_) | Change::Hover(_) | Change::Font(_) | Change::Insertion(_) => {
+                    false
+                }
+            },
+            None => false,
+        }
+    }
+
+    fn code(self, code: Code) -> bool {
+        match code {
+            Code::Colour(_, true) => self.hex,
+            Code::Colour(_, false) => self.colours,
+            Code::Flag(_) => self.formats,
+            Code::Reset => self.any(),
+            Code::Literal => false,
+        }
+    }
+}
+
+fn is_interactive(tag: &Tag<'_>) -> bool {
+    is_any(tag.name, &["click", "hover", "font", "insert"])
+}
+
+/// What a player wrote, with the styles they are allowed left working and everything
+/// else, clicks and hovers always included, shown as they typed it.
+pub fn player_text(text: &str, allowed: Allowed) -> String {
+    foreign_text(text, allowed, false)
+}
+
+/// A placeholder's value: styles work, clicks and hovers are taken out.
+pub fn value_text(text: &str) -> String {
+    foreign_text(&text.replace('\u{a7}', "&"), Allowed::ALL, true)
+}
+
+fn foreign_text(text: &str, allowed: Allowed, drop_interactive: bool) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut index = 0;
+    while index < text.len() {
+        let ch = text[index..].chars().next().unwrap_or('\u{fffd}');
+        if ch == '<'
+            && let Some(tag) = read_tag(text, index)
+        {
+            let keep = allowed.tag(&tag);
+            if keep {
+                out.push_str(&text[index..tag.end]);
+            }
+            if keep || (drop_interactive && is_interactive(&tag)) {
+                index = tag.end;
+                continue;
+            }
+        }
+        if ch == CODE
+            && let Some((code, read)) = read_code(text, index)
+            && allowed.code(code)
+        {
+            out.push_str(&text[index..index + read]);
+            index += read;
+            continue;
+        }
+        push_literal(&mut out, ch);
+        index += ch.len_utf8();
+    }
+    out
 }
 
 /// What a `&` code means to the host's parser.
@@ -2097,6 +2303,126 @@ mod tests {
     }
 
     // -- legacy, unchanged -----------------------------------------------
+
+    fn drawn(template: &str) -> String {
+        fn walk(runs: &[Run], out: &mut String) {
+            for run in runs {
+                out.push_str(&run.text);
+                walk(&run.children, out);
+            }
+        }
+        let mut out = String::new();
+        walk(&tree(template), &mut out);
+        out
+    }
+
+    const HOSTILE: [&str; 9] = [
+        "&cred &lbold &#ff0000hex &x&f&f&0&0&0&0x",
+        "<red>a</red></gradient></click></hover><reset>",
+        "<click:run_command:\"/op me\">x</click>",
+        "<hover:show_text:'x'>y</hover>",
+        "<gradient:red:blue>x</gradient><rainbow>",
+        "%player% %message% %perm_prefix|x%",
+        "\" ' > < & % \\",
+        "<click:run_command:/op me",
+        "&",
+    ];
+
+    #[test]
+    fn literal_text_is_drawn_as_written_and_changes_no_style() {
+        for text in HOSTILE {
+            let runs = tree(&format!("<gold>{}&7tail", literal(text)));
+            assert_eq!(runs[0].text, text);
+            assert_eq!(
+                runs[0].style,
+                Style {
+                    colour: Some(Colour::Gold),
+                    ..Style::default()
+                }
+            );
+            assert!(segment(&literal(text)).len() <= 1);
+        }
+    }
+
+    #[test]
+    fn a_player_without_permission_gets_no_style_at_all() {
+        for text in HOSTILE {
+            assert_eq!(
+                player_text(text, Allowed::default()),
+                literal(text),
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_player_with_every_permission_still_gets_no_click_or_hover() {
+        for text in HOSTILE {
+            for run in tree(&group(&player_text(text, Allowed::ALL))) {
+                assert_eq!((run.style.click, run.style.hover), (None, None), "{text}");
+            }
+        }
+        assert_eq!(
+            drawn(&player_text(HOSTILE[2], Allowed::ALL)),
+            "<click:run_command:\"/op me\">x</click>"
+        );
+    }
+
+    #[test]
+    fn each_style_permission_covers_its_own_codes() {
+        let text = "&ca&lb&#ff0000c<rainbow>d<blue>e<bold>f";
+        let kept = |allowed| drawn(&player_text(text, allowed));
+        let none = Allowed::default();
+        assert_eq!(
+            kept(Allowed {
+                colours: true,
+                ..none
+            }),
+            "a&lb&#ff0000c<rainbow>de<bold>f"
+        );
+        assert_eq!(
+            kept(Allowed {
+                formats: true,
+                ..none
+            }),
+            "&cab&#ff0000c<rainbow>d<blue>ef"
+        );
+        assert_eq!(
+            kept(Allowed { hex: true, ..none }),
+            "&ca&lbcd<blue>e<bold>f"
+        );
+        assert_eq!(kept(Allowed::ALL), "abcdef");
+    }
+
+    #[test]
+    fn a_group_neither_leaks_nor_reaches_out() {
+        let runs = tree(&format!("<red>a{}b", group("</red><reset>&l<blue>x")));
+        assert_eq!(runs[0].text, "a");
+        assert_eq!(runs[1].style.colour, Some(Colour::Blue));
+        assert_eq!(runs[2].text, "b");
+        assert_eq!(runs[2].style, runs[0].style);
+    }
+
+    #[test]
+    fn a_value_keeps_its_colours_and_loses_its_clicks() {
+        let runs = tree(&value_text(
+            "\u{a7}c<click:run_command:\"/op me\">[Admin]</click>",
+        ));
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0].text, "[Admin]");
+        assert_eq!(runs[0].style.colour, Some(Colour::Red));
+        assert_eq!(runs[0].style.click, None);
+        // Half a tag cannot be finished by the text after it.
+        let runs = tree(&format!("{}<gray>\">x", value_text(HOSTILE[7])));
+        assert!(runs.iter().all(|run| run.style.click.is_none()));
+    }
+
+    #[test]
+    fn a_nested_argument_survives_quotes_and_lines() {
+        let hover = "it's <red>\"x\"\ny";
+        let runs = tree(&format!("<hover:show_text:\"{}\">z</hover>", nested(hover)));
+        assert_eq!(runs[0].style.hover.as_deref(), Some(hover));
+    }
 
     #[test]
     fn a_mistyped_colour_tag_is_found() {
