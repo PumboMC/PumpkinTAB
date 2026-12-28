@@ -26,11 +26,30 @@ use pumpkin_plugin_api::{
 };
 
 use crate::{
-    SHOW, TOGGLE, USE, chat, condition, pie,
+    SHOW, TOGGLE, USE, chat, condition, groups, perms, pie,
     players::{self, Feature},
     render::{self, View},
     state, tab, text,
 };
+
+/// What `/tab info` and `/tab check` print for PumboPerms.
+fn describe_pumboperms(hello: Option<&perms::Hello>) -> String {
+    match hello {
+        Some(hello) => {
+            let version = if hello.version.is_empty() {
+                "an unknown version"
+            } else {
+                hello.version.as_str()
+            };
+            if hello.passive {
+                format!("{version} (passive; PumboProx rules permissions)")
+            } else {
+                version.to_string()
+            }
+        }
+        None => "not loaded".to_string(),
+    }
+}
 
 /// `/tab`.
 pub fn command() -> Command {
@@ -273,11 +292,16 @@ impl CommandHandler for Placeholders {
 
         let mut message = format!(
             "PumpkinTAB answers {} built-in placeholder(s):",
-            render::BUILT_INS.len()
+            render::BUILT_INS.len() + 2
         );
         for name in render::BUILT_INS {
             message.push_str(&format!("\n  %{name}%"));
         }
+        message.push_str(
+            "\n  %pumboperms_meta:<key>%\n  %perm_meta:<key>%\n\
+             \nThe pumboperms_* placeholders and their perm_* aliases are answered by PumboPerms.\n\
+             Without PumboPerms they stay as written; those in `autohide` are removed.",
+        );
         if snapshot.config.animations.is_empty() {
             message.push_str("\n\nNo animations are configured.");
         } else {
@@ -348,9 +372,9 @@ impl CommandHandler for Preview {
         } else {
             message.push_str(&format!(
                 "\n{left} placeholder(s) are still in the text. This preview has no player in \
-                 view, so %player%, %ping% and %group% have nothing to resolve \
-                 against and a foreign placeholder needs PumpkinPIE. Both are expected here and \
-                 are answered during a real refresh."
+                 view, so %player%, %ping%, %group% and PumboPerms placeholders have nothing to \
+                 resolve against and a foreign placeholder needs PumpkinPIE. Both are expected \
+                 here and are answered during a real refresh."
             ));
         }
         reply(&sender, &message);
@@ -386,15 +410,13 @@ impl CommandHandler for Check {
             return soft_error(
                 &sender,
                 format!(
-                    "{name} is not online. Group resolution is per connected player, because the \
-                     permission manager is asked about that player, so there is nothing to show."
+                    "{name} is not online. Group resolution is per connected player, because \
+                     PumboPerms and the permission manager are asked about that player, so there \
+                     is nothing to show."
                 ),
             );
         };
 
-        let Some((group, sort, reason)) = state::resolve_for(&handle) else {
-            return soft_error(&sender, "PumpkinTAB has no state.");
-        };
         let world = handle.get_world().get_name();
         let viewers = tab::look(&server, &snapshot, &[&handle]).await;
         let Some(viewer) = viewers.first() else {
@@ -402,12 +424,17 @@ impl CommandHandler for Check {
         };
         let view = &viewer.view;
         let config = &snapshot.config;
+        let group = view.group.unwrap_or(crate::config::DEFAULT_GROUP);
+        let sort = viewer.order;
 
         let mut message = format!("{name} is shown as '{group}'");
-        message.push_str(match reason {
-            Some("granted") => " because its node is granted.",
-            Some("op level") => " because no node is granted but the op level qualifies.",
-            _ => " because no group matched, so this is the fallback.",
+        message.push_str(match viewer.reason {
+            Some(groups::Reason::Granted) => " because its group node is granted.",
+            Some(groups::Reason::Member) => " because PumboPerms lists it in that group.",
+            Some(groups::Reason::OpLevel) => {
+                " because no group node is granted but its op level qualifies."
+            }
+            None => " because no group matched, so this is the fallback.",
         });
         if snapshot.plan.sorting.is_empty() {
             message.push_str(&format!("\nsort order: {sort}"));
@@ -416,6 +443,27 @@ impl CommandHandler for Check {
         }
         message.push_str(&format!("\nworld: {world}"));
         message.push_str(&format!("\nping: {}", describe_ping(handle.get_ping())));
+        let hello = perms::hello().await;
+        message.push_str(&format!(
+            "\nPumboPerms: {}",
+            describe_pumboperms(hello.as_ref())
+        ));
+        if let Some(info) = &view.perms {
+            message.push_str(&format!(
+                "\nPumboPerms rank: '{}' ({}), weight {}, prefix '{}', suffix '{}'",
+                info.rank, info.rank_display, info.weight, info.prefix, info.suffix
+            ));
+            message.push_str(&format!(
+                "\nPumboPerms groups: {}",
+                if info.groups.is_empty() {
+                    "(none)".to_string()
+                } else {
+                    info.groups.join(", ")
+                }
+            ));
+        } else if hello.as_ref().is_some_and(|hello| hello.passive) {
+            message.push_str("\nPumboPerms has no data for this player yet (passive mode).");
+        }
         message.push_str(&format!(
             "\nheader/footer here: {}",
             yes_no(config.header_footer.applies_in(&world))
@@ -655,6 +703,11 @@ impl CommandHandler for Info {
                 snapshot.plan.sorting.len()
             ));
         }
+        let hello = perms::hello().await;
+        message.push_str(&format!(
+            "\n  PumboPerms: {}",
+            describe_pumboperms(hello.as_ref())
+        ));
         for problem in config.problems() {
             message.push_str(&format!("\n! {problem}"));
         }

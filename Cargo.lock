@@ -269,6 +269,7 @@ dependencies = [
  "pumpkin-pie",
  "pumpkin-plugin-api",
  "serde",
+ "serde_json",
  "serde_norway",
  "tracing",
 ]

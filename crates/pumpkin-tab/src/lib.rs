@@ -13,32 +13,33 @@
 //! qualify for**, and as `default` if none match. See [`config::Config::groups`]
 //! and [`groups`].
 //!
+//! With [PumboPerms](https://github.com/PumboMC/PumboPerms) loaded, a player
+//! qualifies for the first listed group that PumboPerms reports among their
+//! inherited groups; see [`perms`]. `default` is skipped there so
+//! `op-level-groups` still reaches an operator PumboPerms puts in `default`; it
+//! remains the final fallback. Without PumboPerms, a player qualifies for a group
+//! whose node `group.<name>` is granted on the host.
+//!
 //! A group entry carries a name and nothing else: no `prefix`, no `suffix`, no
 //! `order`, no `permission`. A prefix would then be defined twice - here and in
-//! PumpkinPerm - and the two copies would eventually disagree. It belongs to
-//! PumpkinPerm and reaches the tab list as `%perm_prefix%`.
+//! PumboPerms - and the two copies would eventually disagree. It belongs to
+//! PumboPerms and reaches the tab list as `%pumboperms_prefix%` or its
+//! `%perm_prefix%` alias.
 //!
 //! There is no per-group `permission` field either. The node is **derived from
-//! the name**, as `PumpkinPerm:group.<name>`
-//! ([`config::Config::node_for`]), so the name is the group's whole address in
-//! the permission manager. `op-level-groups:` is the other way in: an op level
-//! mapped to a group qualifies for it without anybody having been granted its
-//! node.
+//! the name**, as `group.<name>` ([`config::Config::node_for`]). PumboPerms gives
+//! an inherited group the same node and publishes it to the host too, so the same
+//! string works when PumboPerms is absent or cannot answer.
 //!
-//! Membership is decided with `has-permission-set`, which answers with three
-//! states rather than two, and all three are used:
+//! `op-level-groups:` is the other way in: an op level mapped to a group
+//! qualifies for it without anybody having been granted its node. With PumboPerms
+//! that fallback asks `check` about the candidate's node, so an explicit denial
+//! still skips the group.
 //!
-//! | Answer | Meaning | This plugin |
-//! |:--|:--|:--|
-//! | `Some(true)` | explicitly granted | in the group |
-//! | `Some(false)` | explicitly denied | not in it, keep looking |
-//! | `None` | never set, so it would inherit | not a member; `op-level-groups` may still qualify them |
-//!
-//! Permissions belong to PumpkinPerm, which owns the weights that keep a junior
-//! moderator from holding an owner's nodes. The two
-//! plugins never call each other: PumpkinTAB's only knowledge of PumpkinPerm is
-//! [`config::PERM_PLUGIN`], the constant the node name is built from, and
-//! pointing that at a different permission plugin is a one-line change.
+//! PumboPerms is optional and absent from the metadata's `dependencies`, like
+//! PumpkinPIE. It is asked through the host's inter-plugin call; when it is not
+//! loaded or has no data for a player yet, PumboPerms placeholders stay written
+//! and groups fall back to the host's permission nodes.
 //!
 //! ## Who owns the refresh loop
 //!
@@ -126,6 +127,8 @@ pub mod condition;
 pub mod config;
 /// Which group a player is shown as.
 pub mod groups;
+/// PumboPerms: groups, rank text and permission checks through its inter-plugin call.
+pub mod perms;
 /// Asking PumpkinPIE for whatever the built-ins could not answer.
 pub mod pie;
 /// What each player switched off.
@@ -367,8 +370,9 @@ impl Plugin for PumpkinTAB {
 
         // Just the command node. Groups are *not* registered here: the node that
         // names a group belongs to the permission plugin that owns it
-        // (`config::PERM_PLUGIN`), and registering `PumpkinPerm:group.<name>` under
-        // this plugin's own name would be a second, conflicting answer.
+        // (PumboPerms, see `config::PERM_PLUGIN`), and registering
+        // `group.<name>` under this plugin's own name would be a second,
+        // conflicting answer.
         let node_count = register_nodes(&context);
 
         // `COMMAND` already contains a colon, so the host does not prefix it again.
@@ -391,8 +395,8 @@ impl Plugin for PumpkinTAB {
         info!(
             "{PLUGIN} {} ready: {group_count} group(s), {animation_count} animation(s), \
              {node_count} permission node(s), refreshing every {refresh} tick(s). \
-             {PROVIDER} is a soft dependency; anything it does not answer is left in the text as \
-             written.",
+             PumboPerms and {PROVIDER} are optional; PumboPerms placeholders stay as written \
+             without it, and anything {PROVIDER} does not answer is left in the text as written.",
             env!("CARGO_PKG_VERSION")
         );
 

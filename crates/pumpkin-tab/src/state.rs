@@ -26,14 +26,13 @@ use std::{
     sync::{Arc, Mutex, MutexGuard, OnceLock},
 };
 
-use pumpkin_plugin_api::{player::Player, scheduler::cancel_task};
+use pumpkin_plugin_api::scheduler::cancel_task;
 
 use crate::{
     board::Board,
     bossbar::{Bar, Key},
     condition::Plan,
     config::Config,
-    groups,
     render::Clock,
 };
 
@@ -258,21 +257,6 @@ pub fn forget_player(player: &str) {
     for bar in bars.values_mut() {
         bar.forget(player);
     }
-}
-
-/// The group `player` is shown as, owned so it outlives the state lock.
-///
-/// Returned as a plain tuple rather than a [`groups::Resolved`], which borrows
-/// from the configuration. `/tab check` needs to keep the answer after the
-/// snapshot is dropped, and a `&str` into an `Arc<Config>` cannot be made to.
-pub fn resolve_for(player: &Player) -> Option<(String, i32, Option<&'static str>)> {
-    let config = snapshot()?.config;
-    let resolved = groups::resolve(&config, player);
-    Some((
-        resolved.name.to_string(),
-        groups::sort_value(&config, &resolved),
-        resolved.reason.map(|reason| reason.as_str()),
-    ))
 }
 
 /// Cancels both loops and empties the bars.

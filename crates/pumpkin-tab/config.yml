@@ -18,7 +18,9 @@ header-footer:
 
 tab-list:
   enabled: true
-  # If you have PIE, you can add more placeholder in the format, such as %ping% or other plugin's expansion.
+  # %perm_prefix% comes from PumboPerms (%pumboperms_prefix% is the same value).
+  # Without PumboPerms it stays as written and `autohide` below removes it.
+  # Other plugins' placeholders, such as %ping%, go to PumpkinPIE.
   format: '%perm_prefix%%player%'
   disabled-worlds: []
 
@@ -79,8 +81,8 @@ animations:
 # two answers are `true:` / `false:` where TAB writes `yes:` / `no:`.
 # `conditions:` is a list; two or more need `type: AND` (the default) or `type:
 # OR`. Comparators: >= > <= < = != <- !<- |- !|- -| !-| plus permission:<node>; a
-# non-number side counts as 0. A condition sees only the placeholders above, so a
-# test on %perm_group% compares that literal text.
+# non-number side counts as 0. A condition sees the built-ins above, PumboPerms
+# placeholders and animations: %perm_group% is the PumboPerms group name.
 #
 # Used by the footer's player/players wording.
 conditions:
@@ -104,8 +106,10 @@ bossbar:
 # whose placeholders all come back empty is hidden. A client draws at most 15.
 #
 # Every player has a sidebar of their own, so %player%, %ping% and %group% work here.
-# Rank, Balance, Kills, Deaths, Claim and Playtime carry no value because this plugin
-# does not know them: put the placeholder of the plugin that does after each one.
+# Rank comes from PumboPerms as %perm_rank% (or %pumboperms_rank%), and its weight
+# and groups as %perm_weight% and %perm_groups%. Balance, Kills, Deaths, Claim and
+# Playtime carry no value because this plugin does not know them: put the
+# placeholder of the plugin that does after each one.
 scoreboard:
   enabled: true
   title: '<aqua><bold>✦ YOURSERVER <reset>✦'
