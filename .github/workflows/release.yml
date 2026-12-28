@@ -59,6 +59,17 @@ jobs:
           if ($version -ne $package.version) { throw "Release tag must match the plugin package version" }
           "value=$version" >> $env:GITHUB_OUTPUT
 
+      # The heading has to name this version, so old notes cannot go out again.
+      - name: Read the release notes
+        id: notes
+        shell: pwsh
+        run: |
+          $lines = @(Get-Content RELEASE_NOTES.md)
+          if ($lines[0] -ne "# ${{ steps.version.outputs.value }}") { throw "RELEASE_NOTES.md must start with the version being released" }
+          $body = (($lines | Select-Object -Skip 1) -join "`n").Trim()
+          if (-not $body) { throw "RELEASE_NOTES.md has no notes" }
+          "body<<END_OF_NOTES`n$body`nEND_OF_NOTES" >> $env:GITHUB_OUTPUT
+
       # Attached bare rather than zipped: it is the only file that ships, and a
       # server admin's next step is to drop it into a `plugins` folder, which is
       # one click from a `.wasm` and two from a zip.
@@ -67,7 +78,7 @@ jobs:
         with:
           tag_name: ${{ inputs.tag || github.ref_name }}
           files: target/wasm32-wasip3/release/pumpkin_tab.wasm
-          body: Updated for Pumpkin 0.3.0.
+          body: ${{ steps.notes.outputs.body }}
           fail_on_unmatched_files: true
 
       # The Market listing, updated from the same file that just became the
@@ -87,4 +98,4 @@ jobs:
           wasm-file: target/wasm32-wasip3/release/pumpkin_tab.wasm
           api-token: ${{ secrets.MARKET_API_TOKEN }}
           track: stable
-          release-notes: Updated for Pumpkin 0.3.0.
+          release-notes: ${{ steps.notes.outputs.body }}
