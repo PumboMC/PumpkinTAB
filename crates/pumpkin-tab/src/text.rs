@@ -187,7 +187,7 @@ pub fn segment(template: &str) -> Vec<Segment<'_>> {
         // pairs the two stray percent signs and produces a placeholder called
         // `" off "`, which then renders as literal text and takes the real one
         // with it.
-        if !is_placeholder_name(name) {
+        if !is_reference(name) {
             // `end`, not `end + 1`: the percent sign that closed this rejected
             // candidate has to be reconsidered as an *opening* one. In
             // `50% off %player%` the first pair is not a placeholder and the
@@ -220,6 +220,15 @@ pub fn is_placeholder_name(name: &str) -> bool {
         && name
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b':' | b'.' | b'-'))
+}
+
+/// Whether the text between two percent signs is a placeholder, with or without a
+/// `|fallback` after its name.
+fn is_reference(inner: &str) -> bool {
+    match inner.split_once('|') {
+        Some((name, fallback)) => is_placeholder_name(name) && !fallback.contains('\n'),
+        None => is_placeholder_name(inner),
+    }
 }
 
 /// Substitutes every placeholder `resolve` answers, leaving the rest as written.
@@ -379,6 +388,26 @@ impl Colour {
         }
     }
 
+    /// The host's named colour closest to this one, for a setting that takes no other.
+    pub fn nearest_named(self) -> NamedColor {
+        let (red, green, blue) = self.rgb();
+        let distance = |colour: Colour| {
+            let (r, g, b) = colour.rgb();
+            [(r, red), (g, green), (b, blue)]
+                .iter()
+                .map(|(a, b)| (i32::from(*a) - i32::from(*b)).pow(2))
+                .sum::<i32>()
+        };
+        let nearest = NAMED_COLOURS
+            .iter()
+            .map(|(_, colour)| *colour)
+            .min_by_key(|colour| distance(*colour));
+        match nearest.map(Colour::to_host) {
+            Some(NamedOrRgb::Named(named)) => named,
+            _ => NamedColor::White,
+        }
+    }
+
     /// The host's named colour, or the exact RGB triple for a hex one.
     fn to_host(self) -> NamedOrRgb {
         match self {
@@ -458,6 +487,19 @@ fn legacy_colour(code: char) -> Option<Colour> {
         .iter()
         .find(|(_, colour)| colour.legacy_code() == code)
         .map(|(_, colour)| *colour)
+}
+
+/// The colour text written straight after `rendered` would have.
+pub fn trailing_colour(rendered: &str) -> Option<Colour> {
+    let runs = tree(&format!("{}.", rendered.replace('\u{a7}', "&")));
+    let mut run = runs.last()?;
+    while let Some(child) = run.children.last() {
+        run = child;
+    }
+    match &run.style.gradient {
+        Some(stops) => stops.last().copied(),
+        None => run.style.colour,
+    }
 }
 
 /// Whether `name` is one of `names`, without regard to case.
@@ -1781,6 +1823,26 @@ mod tests {
     /// A closing tag closes its own style and leaves the rest alone. This is the
     /// case legacy cannot express at all, so it is the first thing the tree has
     /// to get right.
+    #[test]
+    fn a_fallback_belongs_to_the_placeholder_and_a_lone_bar_does_not() {
+        let names = |text: &str| -> Vec<String> {
+            segment(text)
+                .into_iter()
+                .filter_map(|part| match part {
+                    Segment::Placeholder(name) => Some(name),
+                    Segment::Text(_) => None,
+                })
+                .collect()
+        };
+        assert_eq!(names("%a|not set%"), ["a|not set"]);
+        assert_eq!(names("%a|%"), ["a|"]);
+        // The shapes a config could already hold.
+        assert_eq!(names("%kills%|%deaths%"), ["kills", "deaths"]);
+        assert_eq!(names("%a%||%b%||5"), ["a", "b"]);
+        assert_eq!(names("%world%|-%b%"), ["world", "b"]);
+        assert_eq!(names("50% | %a%"), ["a"]);
+    }
+
     #[test]
     fn a_closing_tag_restores_the_style_underneath_it() {
         let runs = tree("<red><bold>A</bold>B");

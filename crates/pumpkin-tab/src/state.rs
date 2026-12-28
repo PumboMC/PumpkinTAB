@@ -1,82 +1,74 @@
 //! The plugin's state.
 //!
-//! ## Why the two handles live in their own slots
+//! ## Handles are taken out while they are used
 //!
-//! The WIT resource handles - `BossBar`, `Scoreboard`, `Player`,
-//! `TextComponent` - are **neither `Copy` nor `Clone`**. They are newtypes over a
-//! host resource-table index, and a call that takes one by value consumes it.
-//! That has two consequences, and both are load-bearing:
+//! The WIT resource handles - `BossBar`, `Scoreboard`, `Player`, `TextComponent` - are
+//! neither `Copy` nor `Clone`. The boards and the bars are taken out of their slot for
+//! the duration of a call and put back afterwards, rather than being held behind a lock
+//! while the host is called: a host call may deliver an event back into this plugin
+//! before it returns, and a lock held across it would be a deadlock.
 //!
-//! 1. The configuration sits behind an [`Arc`] so a [`Snapshot`] can be `Clone`
-//!    and copied out from under the lock. A `BTreeSet` of team names and the
-//!    scoreboard's world name are plain data and travel with it.
-//! 2. The two host handles are **taken out of their slot for the duration of a
-//!    call and put back afterwards**, rather than being held behind a lock while
-//!    the host is called.
+//! ## What was sent is remembered, what was resolved is not
 //!
-//! The second is also the reentrancy answer. `pumpkin_plugin_api` warns against
-//! holding a non-reentrant lock across a host call, because the call may deliver
-//! an event back into this plugin before it returns - and `Player::has_permission`
-//! does exactly that, firing `PlayerPermissionCheckEvent`, which the refresh
-//! triggers for every configured group of every player. With the handle *taken
-//! out*, a reentrant call simply finds the slot empty and skips, which is safe.
-//! A lock held across the call would be the deadlock.
-//!
-//! If a body passed to [`with_bar`] or [`with_scoreboard`] panics, the handle is
-//! not put back. The release profile is `panic = "abort"`, so the instance is
-//! gone anyway, and a `/tab reload` builds a fresh one.
+//! Every setter behind the tab list sends a packet whether or not anything changed, most
+//! of them to every client. So the last text sent is kept here and an unchanged one is
+//! not sent again. Nothing is resolved from it, so a refresh still starts from scratch,
+//! and [`install`] forgets it so that a `/tab reload` sends everything once.
 //!
 //! ## What [`install`] deliberately does not own
 //!
-//! The repeating refresh is **not** part of the installed state. It used to be:
-//! `install` cancelled the live task, on the reasonable-looking grounds that a
-//! changed `refresh-interval-ticks` has to be rescheduled - and the only thing
-//! that ever armed a replacement was `on_load`. So the first `/tab reload` left
-//! the plugin pushing nothing at all, and the single one-shot refresh the command
-//! does by hand, until the server was restarted. That is the whole of "placeholders
-//! only update when I reload".
-//!
-//! The schedule now belongs to [`crate::restart_refresh`], which arms it from
-//! `on_load` and from a *successful* reload. This module only remembers which task
-//! is live, in a [`Refresh`], so that it can be cancelled exactly once.
-//!
-//! The scoreboard handles are per player. Their presence records which player's
-//! objective has been initialized; it must not be inferred from another board.
-//! Rendered rows themselves are rebuilt by [`crate::tab::refresh_all`].
+//! The repeating tasks belong to [`crate::restart_refresh`], which arms them from
+//! `on_load` and from a *successful* reload. This module only remembers which are live,
+//! each in a [`Refresh`], so that they can be cancelled exactly once.
 
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeMap,
     sync::{Arc, Mutex, MutexGuard, OnceLock},
 };
 
-use pumpkin_plugin_api::{
-    boss_bar::BossBar, player::Player, scheduler::cancel_task, scoreboard::Scoreboard,
+use pumpkin_plugin_api::{player::Player, scheduler::cancel_task};
+
+use crate::{
+    board::Board,
+    bossbar::{Bar, Key},
+    condition::Plan,
+    config::Config,
+    groups,
+    render::Clock,
 };
 
-use crate::{config::Config, groups, render::Clock};
-
-/// The configuration, shared and never mutated in place.
-static CONFIG: OnceLock<Mutex<Option<Arc<Config>>>> = OnceLock::new();
+/// The configuration and what was worked out from it, shared and never mutated in place.
+static CONFIG: Mutex<Option<(Arc<Config>, Arc<Plan>)>> = Mutex::new(None);
 /// The repeating refresh, so it can be cancelled.
 static REFRESH: Mutex<Refresh> = Mutex::new(Refresh::IDLE);
-/// The shared bossbar, taken out for the duration of each use.
-static BAR: Mutex<Option<Arc<BossBar>>> = Mutex::new(None);
+/// The action bar's own loop.
+static ACTION_BAR: Mutex<Refresh> = Mutex::new(Refresh::IDLE);
+/// The boss bars that are up, taken out for the duration of each use.
+static BARS: Mutex<BTreeMap<Key, Bar>> = Mutex::new(BTreeMap::new());
+/// Each Java player's scoreboard, by name.
+static BOARDS: Mutex<BTreeMap<String, Board>> = Mutex::new(BTreeMap::new());
+/// What each player's tab entry, header and footer were last set to, by name.
+static SENT: Mutex<BTreeMap<String, Sent>> = Mutex::new(BTreeMap::new());
 
 // Serializes refreshes, join/leave handlers, and configuration replacement across host calls.
 pub static UPDATE: async_lock::Mutex<()> = async_lock::Mutex::new(());
-/// The sidebar's scoreboard per player, keyed by player name.
-///
-/// Keyed by player rather than by world because each viewer gets their own
-/// board: `java-player.get-scoreboard` hands out a handle whose
-/// `ScoreboardProvider` is that one player, which is what makes a placeholder
-/// resolve against them and nobody else.
-///
-/// A map rather than a `Vec` because the lookup is by name on every refresh, and
-/// because the iteration order has to be stable for the log line.
-static BOARDS: Mutex<BTreeMap<String, Scoreboard>> = Mutex::new(BTreeMap::new());
 
-fn config_slot() -> &'static Mutex<Option<Arc<Config>>> {
-    CONFIG.get_or_init(|| Mutex::new(None))
+/// The tab-list values last sent for one player. [`None`] is never sent.
+#[derive(Debug, Default)]
+pub struct Sent {
+    pub header_footer: Option<(String, String)>,
+    pub name: Option<Option<String>>,
+    pub order: Option<i32>,
+    pub latency: Option<i32>,
+}
+
+/// Stores `new` and says whether it has to be sent.
+pub fn changed<T: PartialEq>(sent: &mut Option<T>, new: T) -> bool {
+    if sent.as_ref() == Some(&new) {
+        return false;
+    }
+    *sent = Some(new);
+    true
 }
 
 /// A guard on a poisoned lock, rather than the panic `lock()` would raise.
@@ -99,31 +91,10 @@ pub(crate) fn recover<T>(result: std::sync::LockResult<MutexGuard<'_, T>>) -> Mu
 pub struct Snapshot {
     /// The configuration.
     pub config: Arc<Config>,
+    /// What has to be asked for before anything is rendered.
+    pub plan: Arc<Plan>,
     /// The clock animations read, so a reload does not restart them.
     pub clock: Clock,
-    /// The sidebar teams that exist.
-    pub teams: BTreeSet<String>,
-    /// How many `lines:` the config in use has, so a reload that shortens the list
-    /// can remove the rows the previous one left behind.
-    ///
-    /// Without this a deleted line's row would sit on every client's sidebar
-    /// forever, because nothing else ever writes that key again.
-    pub line_count: usize,
-    /// The players who currently have a sidebar, by name.
-    pub scoreboard_players: Vec<String>,
-}
-
-impl Snapshot {
-    /// Whether `player` has a sidebar this plugin writes to.
-    ///
-    /// The handle belongs to one player, so somebody who has not been given one -
-    /// a Bedrock client, or a player the board has not been built for yet - must
-    /// not be written to.
-    pub fn owns_player(&self, player: &str) -> bool {
-        self.scoreboard_players
-            .iter()
-            .any(|cached| cached.eq_ignore_ascii_case(player))
-    }
 }
 
 /// The clock, which outlives every reload.
@@ -136,58 +107,32 @@ pub fn clock() -> Clock {
 
 /// Installs a freshly loaded configuration.
 ///
-/// The old bar is emptied first, or it would stay on everybody's screen with no
-/// way to remove it. The clock is *kept*, so a `/tab reload` does not restart
-/// every animation from frame zero.
+/// The old bars are emptied first, or they would stay on screen with no way to remove
+/// them. The clock is *kept*, so a `/tab reload` does not restart every animation from
+/// frame zero, and so are the boards, which the next refresh brings up to date.
 ///
 /// The refresh task is left alone on purpose; see the module header.
 pub async fn install(config: Config) {
-    // Empty the old bar before dropping the handle, while it is still reachable.
-    let previous_bar = recover(BAR.lock()).take();
-    if let Some(bar) = previous_bar {
-        bar.remove_all().await;
+    remove_bars().await;
+    recover(SENT.lock()).clear();
+    let plan = Plan::new(&config);
+    *recover(CONFIG.lock()) = Some((Arc::new(config), Arc::new(plan)));
+}
+
+async fn remove_bars() {
+    for bar in take_bars().into_values() {
+        bar.handle.remove_all().await;
     }
-
-    // Keep the handles on reload: their player-specific objectives still exist
-    // and are needed both for updates and for disabling the sidebar.
-
-    let mut slot = recover(config_slot().lock());
-    *slot = Some(Arc::new(config));
 }
 
 /// A copy of the configuration, or [`None`] before the plugin has loaded.
 pub fn snapshot() -> Option<Snapshot> {
-    let config = recover(config_slot().lock());
-    let config = config.as_ref()?.clone();
+    let (config, plan) = recover(CONFIG.lock()).clone()?;
     Some(Snapshot {
         config,
+        plan,
         clock: clock(),
-        teams: recover(TEAMS.lock()).clone(),
-        line_count: line_count(),
-        scoreboard_players: recover(BOARDS.lock()).keys().cloned().collect(),
     })
-}
-
-/// The configuration, for the command handlers.
-pub fn config() -> Option<Arc<Config>> {
-    recover(config_slot().lock()).clone()
-}
-
-/// The sidebar teams that exist.
-static TEAMS: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
-
-/// How many `lines:` were in use when the sidebar was last built.
-static LINE_COUNT: Mutex<usize> = Mutex::new(0);
-
-/// Records how many sidebar lines exist, so the next build can clean up after a
-/// shorter list.
-pub fn set_line_count(count: usize) {
-    *recover(LINE_COUNT.lock()) = count;
-}
-
-/// The line count in force, for a build that has not happened yet.
-pub fn line_count() -> usize {
-    *recover(LINE_COUNT.lock())
 }
 
 /// Which refresh task is live, and the bookkeeping that keeps it that way.
@@ -234,114 +179,84 @@ impl Refresh {
     }
 }
 
-/// Records the live refresh, returning the task it displaced.
-///
-/// The displaced id is returned rather than logged because overwriting it is the
-/// bug this type exists to prevent: a task whose id is lost can never be
-/// cancelled. [`crate::restart_refresh`] takes the old one out first, so it
-/// always sees [`None`] here, and the tests in this module are what assert that.
-pub fn arm_refresh(task: u32) -> Option<u32> {
-    recover(REFRESH.lock()).arm(task)
+/// One of the two repeating tasks.
+#[derive(Debug, Clone, Copy)]
+pub enum Loop {
+    Refresh,
+    ActionBar,
 }
 
-/// Takes the live refresh out, returning its id so it can be cancelled.
-///
-/// The other half of the swap [`arm_refresh`] performs, and the single place the
-/// id a task was given is read back out.
-pub fn take_refresh() -> Option<u32> {
-    recover(REFRESH.lock()).take()
+impl Loop {
+    fn slot(self) -> MutexGuard<'static, Refresh> {
+        recover(match self {
+            Self::Refresh => REFRESH.lock(),
+            Self::ActionBar => ACTION_BAR.lock(),
+        })
+    }
+
+    /// Records the live task, returning the one it displaced.
+    ///
+    /// The displaced id is returned rather than logged because overwriting it is the bug
+    /// [`Refresh`] exists to prevent. [`crate::restart_refresh`] takes the old one out
+    /// first, so it always sees [`None`] here.
+    pub fn arm(self, task: u32) -> Option<u32> {
+        self.slot().arm(task)
+    }
+
+    /// Takes the live task out, returning its id so it can be cancelled.
+    pub fn take(self) -> Option<u32> {
+        self.slot().take()
+    }
 }
 
-/// Installs the bar.
-pub fn set_bar(bar: BossBar) {
-    *recover(BAR.lock()) = Some(Arc::new(bar));
+/// Takes the boss bars out, to be handed back with [`put_bars`].
+pub fn take_bars() -> BTreeMap<Key, Bar> {
+    std::mem::take(&mut *recover(BARS.lock()))
 }
 
-/// Whether a shared bossbar already exists.
-pub fn has_bar() -> bool {
-    recover(BAR.lock()).is_some()
+pub fn put_bars(bars: BTreeMap<Key, Bar>) {
+    *recover(BARS.lock()) = bars;
 }
 
-/// Takes the sidebar handles out, for a teardown that has to write to each one
-/// before they go.
-///
-/// Returns [`None`] when there are none, so a teardown can be skipped when there
-/// is nothing to remove.
-pub fn take_scoreboards() -> Option<BTreeMap<String, Scoreboard>> {
-    let taken = std::mem::take(&mut *recover(BOARDS.lock()));
-    (!taken.is_empty()).then_some(taken)
+/// Uses `player`'s board, which is an empty one the first time.
+pub fn with_board<R>(player: &str, body: impl FnOnce(&mut Board) -> R) -> R {
+    let mut board = recover(BOARDS.lock()).remove(player).unwrap_or_default();
+    let out = body(&mut board);
+    if board.is_live() {
+        recover(BOARDS.lock()).insert(player.to_string(), board);
+    }
+    out
 }
 
-/// The group teams the sidebar created.
-pub fn teams() -> BTreeSet<String> {
-    recover(TEAMS.lock()).clone()
-}
-
-/// Installs the sidebar handles, one per player that shows it.
-///
-/// Every `java-player.get-scoreboard` pushes a **new** entry into the plugin's
-/// resource table and nothing reuses one, so these are fetched once per player and
-/// kept for as long as that player is here rather than per refresh. wit-bindgen
-/// gives each owned handle a `Drop` that calls the host's `[resource-drop]`, so
-/// the table entries come back when a handle is dropped - which is what
-/// [`forget_player`] is for.
-///
-/// Replacing the map wholesale is what makes a reload pick up a changed set: the
-/// old handles are dropped and the new set built.
-pub fn set_scoreboards(boards: BTreeMap<String, Scoreboard>) {
-    *recover(BOARDS.lock()) = boards;
-}
-
-/// Installs one player's handle, adding to whatever is already there.
-///
-/// Per player rather than replacing the map, because a joining player gains a
-/// board without disturbing the ones everybody else already has.
-pub fn insert_scoreboard(player: String, board: Scoreboard) {
-    recover(BOARDS.lock()).insert(player, board);
-}
-
-/// Drops one player's handle, so their board goes with them.
-///
-/// The handle is dropped, and with it the host's resource-table entry for it.
-pub fn forget_player(player: &str) {
-    recover(BOARDS.lock()).remove(player);
-}
-
-/// How many sidebar handles exist, for the startup log.
-pub fn scoreboard_count() -> usize {
+/// How many players have a scoreboard of their own, for `/tab info`.
+pub fn board_count() -> usize {
     recover(BOARDS.lock()).len()
 }
 
-/// Whether the sidebar is on, so a refresh knows to write it.
-pub fn needs_scoreboard() -> bool {
-    config().is_some_and(|config| config.scoreboard.enabled)
+/// Uses what `player` was last sent, taking it out for the duration.
+pub fn with_sent(player: &str, body: impl FnOnce(&mut Sent)) {
+    let mut sent = recover(SENT.lock()).remove(player).unwrap_or_default();
+    body(&mut sent);
+    recover(SENT.lock()).insert(player.to_string(), sent);
 }
 
-/// Records the teams the sidebar created.
-pub fn set_teams(teams: BTreeSet<String>) {
-    *recover(TEAMS.lock()) = teams;
+/// Forgets what `player` was sent, so the next refresh sends all of it.
+pub fn forget_sent(player: &str) {
+    recover(SENT.lock()).remove(player);
 }
 
-/// A shared handle for an async update, without holding the state lock.
-pub fn bar() -> Option<Arc<BossBar>> {
-    recover(BAR.lock()).clone()
-}
-
-/// Uses the sidebar handle for `world`, taking it out for the duration.
+/// Drops everything held for a player who left, and with it the host's table entries.
 ///
-/// Returns [`None`] when that world has no sidebar, which is the normal case: the
-/// feature is off by default, a world can be excluded by `disabled-worlds`, and a
-/// `/tab reload` with it off leaves none behind.
-pub fn with_scoreboard<R>(world: &str, body: impl FnOnce(&Scoreboard) -> R) -> Option<R> {
-    let mut boards = recover(BOARDS.lock());
-    let board = boards.get_mut(world)?;
-    let out = body(board);
-    Some(out)
-}
-
-/// The players who currently have a sidebar, in a stable order.
-pub fn scoreboard_players() -> Vec<String> {
-    recover(BOARDS.lock()).keys().cloned().collect()
+/// Also done when somebody joins, so that nothing left from an earlier connection can
+/// pass for something this one was sent.
+pub fn forget_player(player: &str) {
+    recover(BOARDS.lock()).remove(player);
+    forget_sent(player);
+    let mut bars = recover(BARS.lock());
+    bars.retain(|(_, owner), _| owner.as_deref() != Some(player));
+    for bar in bars.values_mut() {
+        bar.forget(player);
+    }
 }
 
 /// The group `player` is shown as, owned so it outlives the state lock.
@@ -350,7 +265,7 @@ pub fn scoreboard_players() -> Vec<String> {
 /// from the configuration. `/tab check` needs to keep the answer after the
 /// snapshot is dropped, and a `&str` into an `Arc<Config>` cannot be made to.
 pub fn resolve_for(player: &Player) -> Option<(String, i32, Option<&'static str>)> {
-    let config = config()?;
+    let config = snapshot()?.config;
     let resolved = groups::resolve(&config, player);
     Some((
         resolved.name.to_string(),
@@ -359,57 +274,31 @@ pub fn resolve_for(player: &Player) -> Option<(String, i32, Option<&'static str>
     ))
 }
 
-/// Cancels the refresh and empties the bar.
-///
-/// The sidebar objective is deliberately left in place. It is a server-wide thing
-/// with a real name, and a `/tab reload` should not make every client's sidebar
-/// blink out for a moment; the objective is updated in place instead.
+/// Cancels both loops and empties the bars.
 pub async fn unload() {
-    if let Some(task) = take_refresh() {
+    for task in [Loop::Refresh.take(), Loop::ActionBar.take()]
+        .into_iter()
+        .flatten()
+    {
         cancel_task(task);
     }
-    let previous_bar = recover(BAR.lock()).take();
-    if let Some(bar) = previous_bar {
-        bar.remove_all().await;
-    }
+    remove_bars().await;
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn snapshot(player: Option<&str>) -> Snapshot {
-        Snapshot {
-            config: Arc::new(Config::default()),
-            clock: clock(),
-            teams: BTreeSet::new(),
-            line_count: 0,
-            scoreboard_players: player.into_iter().map(str::to_string).collect(),
-        }
-    }
-
     #[test]
-    fn a_snapshot_without_a_player_owns_nobody() {
-        assert!(!snapshot(None).owns_player("Steve"));
-        assert!(!snapshot(None).owns_player(""));
-    }
-
-    /// The handle belongs to one player, and that is the entire point: another
-    /// player's board must not be written to it, or one player's placeholders
-    /// would resolve against somebody else.
-    #[test]
-    fn a_snapshot_owns_only_its_own_player() {
-        let owns = snapshot(Some("Steve"));
-        assert!(owns.owns_player("Steve"));
-        assert!(owns.owns_player("steve"));
-        assert!(!owns.owns_player("Alex"));
-    }
-
-    #[test]
-    fn using_a_handle_that_is_not_there_is_not_an_error() {
-        // The bar is off by default, and a `/tab reload` with it still off leaves
-        // none behind. Both must be a plain `None`, not a panic.
-        assert!(bar().is_none());
+    fn an_unchanged_value_is_not_sent_again() {
+        let mut sent = Sent::default();
+        assert!(changed(&mut sent.order, 3));
+        assert!(!changed(&mut sent.order, 3));
+        assert!(changed(&mut sent.order, 4));
+        // Clearing a name is a value of its own, and is sent the first time too.
+        assert!(changed(&mut sent.name, None));
+        assert!(!changed(&mut sent.name, None));
+        assert!(changed(&mut sent.name, Some("a".to_string())));
     }
 
     #[test]

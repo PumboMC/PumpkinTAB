@@ -14,6 +14,15 @@
 //! 4. **Everything else** is handed to PIE in one batch per refresh, and whatever
 //!    PIE cannot answer is left in the text as written.
 //!
+//! `%name|text%` shows `text` when nothing answers `%name%` or the answer is empty,
+//! and `placeholder-replacements:` swaps an answer for something else. Both change
+//! only what is displayed: a condition and a sorting rule see the answer itself.
+//!
+//! A value from PIE that is needed before that batch - for a condition that picks a
+//! design, a sorting rule, a fallback or a replacement - is asked for in a batch of
+//! its own first. [`crate::condition::Plan`] lists those, and a config that uses none
+//! of them never sends it.
+//!
 //! An unknown name is never blanked. It is left exactly as the author wrote it,
 //! which is what TAB.java does and the only useful behaviour: a typo has to be
 //! visible, and blanking it would hide both the typo and the fact that something
@@ -60,9 +69,10 @@
 //!
 //! Three deliberate differences from TAB, all forced by the host:
 //!
-//! - **A condition sees the built-ins and nothing else.** It is evaluated during
-//!   the local pass, which happens *before* the PIE batch, so a condition on
-//!   `%perm_group%` compares the literal text `%perm_group%`.
+//! - **A condition sees the built-ins and nothing else,** unless
+//!   `conditions-use-pie: true` is set or it picks a design. It is evaluated during
+//!   the local pass, which happens *before* the PIE batch, so by default a condition
+//!   on `%perm_group%` compares the literal text `%perm_group%`.
 //! - **No relational conditions.** `%viewer:…%` and `%rel_condition:…%` exist to
 //!   read one placeholder as the viewer and another as the target. There is only
 //!   ever one [`View`] per line on this WIT - and `set-tab-list-name` broadcasts
@@ -107,7 +117,7 @@
 //! once-a-second refresh is a hang. Anything else may nest up to [`MAX_DEPTH`]
 //! levels, whether it is reached directly, from a frame or from another condition.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use pumpkin_plugin_api::Server;
 use pumpkin_plugin_api::common::GameMode;
@@ -171,7 +181,7 @@ impl Path<'_> {
 /// Documented in the shipped `config.yml` as well; this list is what actually
 /// answers, and [`BUILT_IN_ALIASES`] are in it because an alias answers just as
 /// much as a first-class name does.
-pub const BUILT_INS: [&str; 17] = [
+pub const BUILT_INS: [&str; 30] = [
     "player",
     "viewer",
     "ping",
@@ -189,16 +199,32 @@ pub const BUILT_INS: [&str; 17] = [
     "server_name",
     "tps",
     "mspt",
+    "x",
+    "y",
+    "z",
+    "dimension",
+    "max_health",
+    "food",
+    "pingcolor",
+    "coloredping",
+    "uptime",
+    "time",
+    "date",
+    "server_time",
+    "server_date",
 ];
 
 /// Names written differently from the built-in they resolve to.
 ///
-/// Empty, and the loop below it cannot tell an empty list from a passing one.
-/// TAB.java calls the clock `%time%` and
-/// the date `%date%`, and a config written for TAB used to work here unchanged;
-/// the clock is gone now, so those spellings have nothing to answer them. See the
-/// module header.
-pub const BUILT_IN_ALIASES: [(&str, &str); 0] = [];
+/// The spellings earlier defaults of this plugin used for the clock.
+pub const BUILT_IN_ALIASES: [(&str, &str); 2] = [("server_time", "time"), ("server_date", "date")];
+
+/// Whether this plugin answers `name` without asking PIE.
+pub fn is_local(name: &str) -> bool {
+    name.starts_with(ANIMATION_PREFIX)
+        || name.starts_with(CONDITION_PREFIX)
+        || BUILT_INS.contains(&name)
+}
 
 /// The built-in `name` really answers, following [`BUILT_IN_ALIASES`].
 pub fn canonical_built_in(name: &str) -> &str {
@@ -260,26 +286,38 @@ pub struct View<'a> {
     /// resolution would tie every `View` to a borrow of the configuration.
     pub group: Option<&'a str>,
     /// Permission checks collected once for this viewer before rendering.
-    pub permissions: std::collections::BTreeMap<String, bool>,
+    pub permissions: BTreeMap<String, bool>,
+    /// What PIE answered for the names in [`crate::condition::Plan::foreign`].
+    pub foreign: BTreeMap<String, String>,
+}
+
+impl<'a> View<'a> {
+    /// A view with nobody in it, for text that is the same for everybody.
+    pub fn shared(config: &'a Config, clock: Clock, server: Option<&'a Server>) -> Self {
+        Self {
+            config,
+            clock,
+            server,
+            player: None,
+            group: None,
+            permissions: BTreeMap::new(),
+            foreign: BTreeMap::new(),
+        }
+    }
 }
 
 impl View<'_> {
-    pub async fn read_permissions(&mut self) {
+    pub async fn read_permissions(&mut self, nodes: &BTreeSet<String>) {
         let Some(player) = self.player else { return };
-        let nodes: std::collections::BTreeSet<_> = self
-            .config
-            .conditions
-            .values()
-            .flat_map(|condition| &condition.conditions)
-            .filter_map(|expression| match expression.compile() {
-                Some(Compiled::Permission { node, .. }) => Some(node),
-                _ => None,
-            })
-            .collect();
         for node in nodes {
             let held = player.has_permission(node.clone()).await;
-            self.permissions.insert(node, held);
+            self.permissions.insert(node.clone(), held);
         }
+    }
+
+    /// The answer for `name` before any replacement, for comparing rather than showing.
+    pub fn raw(&self, name: &str) -> Option<String> {
+        self.raw_in(name, &Path::default())
     }
 
     /// Resolves one placeholder name, or [`None`] to leave it as written.
@@ -299,6 +337,13 @@ impl View<'_> {
     /// the two `*_prefix_is_not_a_built_in` tests hold rather than leave to
     /// inspection.
     pub fn resolve_in(&self, name: &str, path: &Path<'_>) -> Option<String> {
+        with_fallback(name, |name| {
+            let value = self.raw_in(name, path)?;
+            Some(self.config.placeholder_replacements.apply(name, value))
+        })
+    }
+
+    fn raw_in(&self, name: &str, path: &Path<'_>) -> Option<String> {
         if let Some(animation) = name.strip_prefix(ANIMATION_PREFIX) {
             return self.frame(animation, &path.enter(name)?);
         }
@@ -311,6 +356,17 @@ impl View<'_> {
                 .and_then(|condition| condition.resolve(self, &path));
         }
         self.built_in(name)
+            .or_else(|| self.foreign.get(name).cloned())
+    }
+
+    /// The local time, by `time.offset` or else `utc-offset-hours`.
+    fn local_seconds(&self) -> i64 {
+        let minutes = self
+            .config
+            .time
+            .offset_minutes()
+            .unwrap_or_else(|| i64::from(self.config.utc_offset_hours) * 60);
+        crate::time::unix_seconds() + minutes * 60
     }
 
     /// The current frame of `animation`, resolved as a template itself.
@@ -402,9 +458,45 @@ impl View<'_> {
             // alone and only stops an idle one from claiming 260.
             "tps" => Some(format!("{:.2}", self.server?.get_tps().min(MAX_TPS))),
             "mspt" => Some(format!("{:.2}", self.server?.get_mspt())),
+            // Block coordinates, as the debug screen rounds them.
+            "x" => player.map(|player| player.get_position().0.floor().to_string()),
+            "y" => player.map(|player| player.get_position().1.floor().to_string()),
+            "z" => player.map(|player| player.get_position().2.floor().to_string()),
+            "dimension" => player.map(|player| player.get_world().get_dimension()),
+            "max_health" => player.map(|player| player.get_max_health().ceil().to_string()),
+            "food" => player.map(|player| player.get_food_level().to_string()),
+            "pingcolor" => {
+                let ping = player.map(Player::get_ping).filter(|ping| *ping > 0)?;
+                Some(self.config.ping_colors.colour(ping).to_string())
+            }
+            "coloredping" => {
+                let ping = player.map(Player::get_ping).filter(|ping| *ping > 0)?;
+                Some(format!("{}{ping}", self.config.ping_colors.colour(ping)))
+            }
+            "uptime" => Some(crate::time::duration(self.clock.elapsed_ms() / 1000)),
+            "time" => Some(crate::time::format(
+                &self.config.time.time_format,
+                self.local_seconds(),
+            )),
+            "date" => Some(crate::time::format(
+                &self.config.time.date_format,
+                self.local_seconds(),
+            )),
             _ => None,
         }
     }
+}
+
+/// Resolves `name|fallback`: the fallback stands in for no answer and an empty one.
+fn with_fallback(name: &str, resolve: impl Fn(&str) -> Option<String>) -> Option<String> {
+    let Some((name, fallback)) = name.split_once('|') else {
+        return resolve(name);
+    };
+    Some(
+        resolve(name)
+            .filter(|value| !value.trim().is_empty())
+            .unwrap_or_else(|| fallback.to_string()),
+    )
 }
 
 /// The host's op level as the number the config and a condition both use.
@@ -755,12 +847,20 @@ impl Expression {
     /// `contains`, so only one at the very start of the expression counts -
     /// `permission:` is all legal placeholder-name characters and would otherwise
     /// match inside `%…%`.
+    ///
+    /// A `%name|fallback%` is the one placeholder that can hold a symbol, which is why
+    /// the search looks for one outside every `%…%` rather than anywhere.
     fn compile(&self) -> Option<Compiled> {
         for operator in OPERATORS {
             if !self.text.contains(operator.symbol()) {
                 continue;
             }
-            let (left, right) = split(&self.text, operator.symbol())?;
+            let Some((left, right)) = split(&self.text, operator.symbol()) else {
+                if self.text.contains('|') {
+                    continue;
+                }
+                return None;
+            };
             return Some(Compiled::Compare {
                 operator,
                 left,
@@ -782,6 +882,14 @@ impl Expression {
         None
     }
 
+    /// The permission node the expression checks, if it is a node check.
+    pub fn node(&self) -> Option<String> {
+        match self.compile()? {
+            Compiled::Permission { node, .. } => Some(node),
+            Compiled::Compare { .. } => None,
+        }
+    }
+
     /// Whether the expression holds, or [`None`] if it cannot be decided here.
     ///
     /// [`None`] is a real answer, not a failure: a `permission:` expression has no
@@ -793,7 +901,11 @@ impl Expression {
     }
 
     fn test_in(&self, view: &View<'_>, path: &Path<'_>) -> Option<bool> {
-        let resolve = |side: &str| text::substitute(side, |name| view.resolve_in(name, path));
+        let resolve = |side: &str| {
+            text::substitute(side, |name| {
+                with_fallback(name, |name| view.raw_in(name, path))
+            })
+        };
         match self.compile()? {
             Compiled::Permission { node, held } => {
                 view.permissions.get(&node).map(|value| *value == held)
@@ -922,14 +1034,7 @@ mod tests {
             "conditions:\n  self_cycle:\n    conditions: ['%condition:self_cycle%=true']\n    true: 'yes'\n    false: 'no'\n  a:\n    conditions: ['%condition:b%=true']\n    true: 'yes'\n    false: 'no'\n  b:\n    conditions: ['%condition:a%=true']\n    true: 'true'\n    false: 'false'\n  output_cycle:\n    conditions: ['1=1']\n    true: '%condition:output_cycle%'\n  simple:\n    conditions: ['1=1']\n    true: 'yes'\n  nested:\n    conditions: ['%condition:simple%=yes']\n    true: 'works'\n",
         )
         .expect("valid");
-        let view = View {
-            config: &config,
-            clock: Clock::start(),
-            server: None,
-            player: None,
-            group: None,
-            permissions: Default::default(),
-        };
+        let view = View::shared(&config, Clock::start(), None);
         assert_eq!(view.resolve("condition:self_cycle").as_deref(), Some("no"));
         assert_eq!(view.resolve("condition:a").as_deref(), Some("no"));
         assert_eq!(
@@ -946,19 +1051,57 @@ mod tests {
             "conditions:\n  simple:\n    conditions: ['1=1']\n    true: 'yes'\n  nested:\n    conditions: ['%condition:simple%=yes']\n    true: 'works'\n    false: 'broken'\n  outer:\n    conditions: ['1=2']\n    true: 'no'\n    false: '%condition:nested%'\nanimations:\n  frame:\n    change-interval: 1000\n    texts: ['%condition:nested%']\n  outer_frame:\n    change-interval: 1000\n    texts: ['%condition:outer%']\n",
         )
         .expect("valid");
-        let view = View {
-            config: &config,
-            clock: Clock::start(),
-            server: None,
-            player: None,
-            group: None,
-            permissions: Default::default(),
-        };
+        let view = View::shared(&config, Clock::start(), None);
         assert_eq!(view.resolve("animation:frame").as_deref(), Some("works"));
         assert_eq!(view.resolve("condition:outer").as_deref(), Some("works"));
         assert_eq!(
             view.resolve("animation:outer_frame").as_deref(),
             Some("works")
+        );
+    }
+
+    #[test]
+    fn a_fallback_stands_in_for_no_answer_and_an_empty_one() {
+        let config = Config::parse("groups: [default]\n").expect("valid");
+        let mut view = View::shared(&config, Clock::start(), None);
+        view.foreign.insert("full".into(), "7".into());
+        view.foreign.insert("empty".into(), String::new());
+        assert_eq!(
+            render_locally(
+                &view,
+                "%full|a% %empty|b c% %nope|-% %nope% %full% [%nope|%]"
+            ),
+            "7 b c - %nope% 7 []"
+        );
+    }
+
+    #[test]
+    fn a_replacement_changes_what_is_shown_and_not_what_is_compared() {
+        let config = Config::parse(
+            "conditions:\n  rich:\n    conditions: ['%money|0%>=100']\n    true: 'rich %money%'\n\
+             placeholder-replacements:\n  money:\n    0-99: poor\n    else: '$%value%'\n",
+        )
+        .expect("valid");
+        let mut view = View::shared(&config, Clock::start(), None);
+        assert_eq!(render_locally(&view, "%condition:rich%"), "false");
+        view.foreign.insert("money".into(), "150".into());
+        assert_eq!(render_locally(&view, "%condition:rich%"), "rich $150");
+        view.foreign.insert("money".into(), "5".into());
+        assert_eq!(
+            render_locally(&view, "%money% %condition:rich%"),
+            "poor false"
+        );
+    }
+
+    #[test]
+    fn a_fallback_can_hold_an_operator() {
+        assert_eq!(
+            Expression::new("%a|<none>%=<none>").compile(),
+            Some(Compiled::Compare {
+                operator: Operator::Equals,
+                left: "%a|<none>%".to_string(),
+                right: "<none>".to_string(),
+            })
         );
     }
 
@@ -1034,10 +1177,8 @@ mod tests {
 
     #[test]
     fn an_alias_that_is_not_one_is_left_alone() {
-        // `BUILT_IN_ALIASES` is empty since the clock went, so nothing is ever
-        // rewritten - but `canonical_built_in` stays in the pipeline because
         // PumpkinPIE's own `%player_name%` and siblings are matched on the name
-        // after this, and a no-op here is what makes that safe.
+        // after this, so anything that is not an alias has to come back unchanged.
         for name in ["player", "ping", "nope", "time", "date"] {
             assert_eq!(canonical_built_in(name), name, "%{name}% was rewritten");
         }
@@ -1062,7 +1203,7 @@ mod tests {
     /// up in the unresolved report.
     #[test]
     fn every_built_in_has_an_arm_and_every_arm_is_listed() {
-        const ARMED: [&str; 17] = [
+        const ARMED: [&str; 28] = [
             "player",
             "viewer",
             "ping",
@@ -1080,6 +1221,17 @@ mod tests {
             "server_name",
             "tps",
             "mspt",
+            "x",
+            "y",
+            "z",
+            "dimension",
+            "max_health",
+            "food",
+            "pingcolor",
+            "coloredping",
+            "uptime",
+            "time",
+            "date",
         ];
         let mut expected: Vec<&str> = ARMED.into();
         // An alias resolves before the match, so it is never an arm of its own -
