@@ -12,8 +12,8 @@
 //! comparison and not a "does it parse" or "does it look close" judgement. The
 //! one exception is line endings, which no edit implies; see [`classify`].
 //!
-//! Unlike PumpkinPerm there is nothing here a command has to write back:
-//! assignments live in PumpkinPerm, and every setting here belongs to the admin.
+//! Unlike PumboPerms there is nothing here a command has to write back:
+//! assignments live in PumboPerms, and every setting here belongs to the admin.
 //! So there is nothing to gain from a second file and everything to lose from
 //! rewriting this one.
 
@@ -846,6 +846,269 @@ scoreboard:
   disabled-worlds: []
 "####,
     },
+    Superseded {
+        label: "the default from before PumboPerms support",
+        // The 2.1.0 default, whose comments still described placeholders around
+        // the old permission plugin. The values are unchanged; only the comments
+        // in the new default name PumboPerms.
+        text: r####"header-footer:
+  enabled: true
+  header:
+    - '<dark_gray>&m                                      &r'
+    - '<aqua><bold>✦ YOURSERVER <reset>✦'
+    - '<white>ᴘʟᴀʏ.ʏᴏᴜʀꜱᴇʀᴠᴇʀ.ᴄᴏᴍ'
+    - ''
+  footer:
+    - ''
+    - '<aqua>/ᴅɪꜱᴄᴏʀᴅ /ꜱᴛᴏʀᴇ /ᴠᴏᴛᴇ'
+    - ''
+    - '<#D4D4D4>ᴄᴜʀʀᴇɴᴛʟʏ <white>%online%<#D4D4D4> %condition:players% ᴀʀᴇ ᴄᴏɴɴᴇᴄᴛᴇᴅ'
+
+  disabled-worlds: []
+
+# animations usage example:
+#   - '%animation:logo%' # where logo is the name
+
+tab-list:
+  enabled: true
+  # If you have PIE, you can add more placeholder in the format, such as %ping% or other plugin's expansion.
+  format: '%perm_prefix%%player%'
+  disabled-worlds: []
+
+  # if placeholder cannot resolve, will automatically hide it
+  autohide:
+    - '%perm_prefix%'
+
+# Highest first, and the position IS the sort order.
+groups:
+  - owner
+  - admin
+  - moderator
+  - vip
+  - default
+
+animations:
+  logo: # logo is the name
+    change-interval: 1000
+    texts:
+      - '&d-&3--------------'
+      - '&3-&d-&3-------------'
+      - '&3--&d-&3------------'
+      - '&3---&d-&3-----------'
+      - '&3----&d-&3----------'
+      - '&3-----&d-&3---------'
+      - '&3------&d-&3--------'
+      - '&3-------&d-&3-------'
+      - '&3--------&d-&3------'
+      - '&3---------&d-&3-----'
+      - '&3----------&d-&3----'
+      - '&3-----------&d-&3---'
+      - '&3------------&d-&3--'
+      - '&3-------------&d-&3-'
+      - '&3--------------&d-&3'
+      - '&3-------------&d-&3-'
+      - '&3------------&d-&3--'
+      - '&3-----------&d-&3---'
+      - '&3----------&d-&3----'
+      - '&3---------&d-&3-----'
+      - '&3--------&d-&3------'
+      - '&3-------&d-&3-------'
+      - '&3------&d-&3--------'
+      - '&3-----&d-&3---------'
+      - '&3----&d-&3----------'
+      - '&3---&d-&3-----------'
+      - '&3--&d-&3------------'
+      - '&3-&d-&3-------------'
+
+  barcolors:
+    change-interval: 1000
+    texts:
+      - 'RED'
+      - 'BLUE'
+      - 'GREEN'
+      - 'YELLOW'
+
+# A named test used as %condition:<name>%. Same shape as Java TAB's, except the
+# two answers are `true:` / `false:` where TAB writes `yes:` / `no:`.
+# `conditions:` is a list; two or more need `type: AND` (the default) or `type:
+# OR`. Comparators: >= > <= < = != <- !<- |- !|- -| !-| plus permission:<node>; a
+# non-number side counts as 0. A condition sees only the placeholders above, so a
+# test on %perm_group% compares that literal text.
+#
+# Used by the footer's player/players wording.
+conditions:
+  players:
+    conditions:
+      - '%online%<2'
+    true: 'ᴘʟᴀʏᴇʀ'
+    false: 'ᴘʟᴀʏᴇʀꜱ'
+
+bossbar:
+  enabled: false
+  title: '&b%server_name% &8| &7%online% online'
+  # pink blue red green yellow purple white, or a template.
+  color: '%animation:barcolors%'
+  # 0.0-1.0, then no-division notches6 notches10 notches12 notches20.
+  health: 1.0
+  division: 'no-division'
+  disabled-worlds: []
+
+# <text>||<number format>||<score>, any part optional. '' is a blank row, a line
+# whose placeholders all come back empty is hidden. A client draws at most 15.
+#
+# Every player has a sidebar of their own, so %player%, %ping% and %group% work here.
+# Rank, Balance, Kills, Deaths, Claim and Playtime carry no value because this plugin
+# does not know them: put the placeholder of the plugin that does after each one.
+scoreboard:
+  enabled: true
+  title: '<aqua><bold>✦ YOURSERVER <reset>✦'
+  lines:
+    - '<gray>Online: <white>%online%'
+    - ''
+    - '<aqua>| <gray>Rank:'
+    - '<aqua>| <gray>Balance:'
+    - '<aqua>| <gray>Kills:'
+    - '<aqua>| <gray>Deaths:'
+    - '<aqua>| <gray>Claim'
+    - '<aqua>| <gray>Playtime'
+    - ''
+    - '<white>ᴘʟᴀʏ.ʏᴏᴜʀꜱᴇʀᴠᴇʀ.ᴄᴏᴍ'
+  render-type: 'integer'
+  entry: ''
+  disabled-worlds: []
+
+# ---------------------------------------------------------------------------------
+# Everything below is off, or changes nothing, until you edit it.
+#
+# `designs:` works in header-footer, tab-list, scoreboard, bossbar, name-tags,
+# action-bar and chat. It is a list, the first entry whose condition holds is used, and what
+# an entry leaves out comes from the section itself:
+#
+#   scoreboard:
+#     designs:
+#       - name: staff                  # for /tab scoreboard show staff
+#         condition: 'group:owner,admin'
+#         title: '&cStaff'
+#         lines: ['&7TPS &f%tps%']
+#
+# A condition is `world:lobby,arena*`, `group:vip`, `permission:my.node`, the name of
+# an entry in `conditions:`, or a comparison like `%health%<5`. `!` in front of the
+# first two or a name turns it around. `;` or a list means all of them.
+#
+# `%name|text%` shows `text` when %name% has no value.
+# ---------------------------------------------------------------------------------
+
+# Tab-list order. Each rule only decides what the ones above it left equal. Empty
+# sorts by `groups`. One of each:
+#   'GROUPS:owner,admin|vip,default'     | puts groups on the same level
+#   'PERMISSIONS:my.first,my.second'
+#   'PLACEHOLDER:%world%:lobby,arena'
+#   'PLACEHOLDER_A_TO_Z:%player%'        and Z_TO_A
+#   'PLACEHOLDER_HIGH_TO_LOW:%ping%'     and LOW_TO_HIGH
+sorting-rules: []
+
+# The text around the name above a player's head. The name itself takes one of the
+# sixteen named colours: `color`, or the colour the prefix ends in.
+# visibility: always never hide-for-other-teams hide-for-own-team
+# collision:  always never push-other-teams push-own-team
+name-tags:
+  enabled: false
+  prefix: '%perm_prefix%'
+  suffix: ''
+  color: ''
+  visibility: 'always'
+  collision: 'always'
+  # true: also replaces the tag of a player who is in a /team team.
+  override-teams: false
+  disabled-worlds: []
+
+# A number under each name tag. `display` replaces the number with text.
+belowname:
+  enabled: false
+  title: '&cHP'
+  value: '%health%'
+  display: ''
+  render-type: 'integer'
+  disabled-worlds: []
+
+# A number beside each name in the tab list.
+playerlist-objective:
+  enabled: false
+  value: '%health%'
+  display: ''
+  # integer or hearts.
+  render-type: 'hearts'
+  disabled-worlds: []
+
+# The line above the hotbar. At most 30 ticks apart, or the client fades it out.
+action-bar:
+  enabled: false
+  interval-ticks: 20
+  text: '&7%world% &8| &7%x% %y% %z%'
+  disabled-worlds: []
+
+# Shows something else in place of a value. A key is a value, a range or `else`, and
+# %value% is what it was:
+#   gamemode: {creative: '&bC', else: ''}
+#   ping: {0-80: '&a%value%', else: '&c%value%'}
+placeholder-replacements: {}
+
+# The colours of %pingcolor% and %coloredping%, up to and including each ping.
+ping-colors:
+  up-to:
+    80: '&a'
+    160: '&e'
+    300: '&6'
+  above: '&c'
+
+# %time% and %date%. The server gives plugins no time zone, so set the offset by hand.
+time:
+  offset: '+00:00'
+  time-format: 'HH:mm:ss'
+  date-format: 'yyyy-MM-dd'
+
+# Chat. While this is off the server writes chat itself. An entry in `designs:` can
+# change format, name-hover and name-click.
+chat:
+  enabled: false
+  # %message% is what was written, %scope% the tag from `local`. The rest is resolved for
+  # the sender. Players' own colours need PumpkinTAB:chat.color, chat.format, chat.hex.
+  format: '%perm_prefix%%player%&7: &f%message%'
+  # Shown over the name, one entry per line. [] shows nothing.
+  name-hover:
+    - '&7Click to message &f%player%'
+  # suggest_command run_command open_url copy_to_clipboard, or '' for nothing.
+  name-click: 'suggest_command:/msg %player% '
+  # true: a message only reaches the sender's world.
+  per-world: false
+  # Sent back when a local or per-world message reached nobody. '' sends nothing.
+  nobody-heard: '&7Nobody heard you.'
+  local:
+    # Blocks a message carries. 0 is off, and everybody reads everything.
+    radius: 0
+    # A message that starts with this reaches everybody anyway.
+    global-prefix: '!'
+    local-tag: ''
+    global-tag: ''
+  links:
+    enabled: true
+    format: '<underlined>%link%'
+  # Only the player who is named sees the highlight and hears the sound.
+  mentions:
+    enabled: true
+    format: '<yellow>%mention%'
+    sound: 'minecraft:entity.experience_orb.pickup'
+  designs: []
+
+# '' keeps the server's own message. Works with chat off.
+join-quit:
+  join: ''
+  quit: ''
+
+# true: entries in `conditions:` can read PumpkinPIE placeholders too.
+conditions-use-pie: false
+"####,
+    },
 ];
 
 /// What an on-disk `config.yml` is, relative to what this build ships.
@@ -947,9 +1210,11 @@ pub const VISIBLE_LINES: usize = 15;
 /// The group everybody is in when no group above matches.
 pub const DEFAULT_GROUP: &str = "default";
 
-/// The plugin whose group nodes identify a group here. PumpkinPerm's metadata
-/// name, which is also its permission namespace.
-pub const PERM_PLUGIN: &str = "PumpkinPerm";
+/// The permission plugin this tab list asks about groups and rank text.
+///
+/// PumboPerms' metadata name, which is also the plugin name its inter-plugin
+/// messages are addressed to.
+pub const PERM_PLUGIN: &str = "pumboperms";
 
 /// How many of an animation's frames a refresh interval will ever show.
 ///
@@ -1083,6 +1348,7 @@ pub struct Config {
     pub join_quit: Lenient<JoinQuit>,
 
     /// Whether every `conditions:` entry can read PumpkinPIE's placeholders.
+    /// PumboPerms placeholders are built in and need no PIE either way.
     ///
     /// Off, because that costs a second message per refresh, and an older config's
     /// conditions have to go on answering as they did.
@@ -1491,10 +1757,10 @@ impl Config {
 
     /// The permission node that identifies `name`.
     ///
-    /// PumpkinPerm owns group membership, and it names a group by
-    /// `PumpkinPerm:group.<name>`. That string is the whole interface between the two
-    /// plugins: PumpkinPerm grants the node, PumpkinTAB asks about it, and neither calls
-    /// the other.
+    /// PumboPerms names an inherited group `group.<name>` and publishes that
+    /// node to Pumpkin; the same string is what its `check` operation expects.
+    /// When PumboPerms is not loaded, any host permission with this node is
+    /// still read as group membership.
     ///
     /// Returns [`None`] for an unusable name rather than a node nobody could ever
     /// be granted, which would fail silently.
@@ -1502,7 +1768,7 @@ impl Config {
         if crate::groups::name_problem(name).is_some() {
             return None;
         }
-        Some(format!("{}:group.{name}", crate::config::PERM_PLUGIN))
+        Some(format!("group.{name}"))
     }
 
     /// The sort value for the group at `index`.
@@ -1706,10 +1972,10 @@ impl HeaderFooter {
 /// them, rather than left on screen as written.
 ///
 /// The default is `["perm_prefix"]`, and that default is the whole reason the
-/// key exists. `%perm_prefix%` needs PumpkinPerm and PumpkinPIE, and an optional
-/// plugin that is not installed is not a typo - so a server running neither would
-/// otherwise show a literal `%perm_prefix%` in front of every name. Every other
-/// placeholder is still left as written, so a typo stays visible.
+/// key exists. `%perm_prefix%` needs PumboPerms, and an optional plugin that is
+/// not installed is not a typo - so a server running without it would otherwise
+/// show a literal `%perm_prefix%` in front of every name. Every other placeholder
+/// is still left as written, so a typo stays visible.
 ///
 /// Anything listed here is dropped from the tab-list entry, the header and the
 /// footer. An entry is a placeholder name, and the `%` signs are optional: both
@@ -1963,8 +2229,8 @@ pub struct Scoreboard {
     /// Fixed lines above the player rows, highest first.
     ///
     /// Each is a template, so placeholders work. They render through the same
-    /// pipeline as everything else, built-ins first and then PumpkinPIE in one
-    /// batch per refresh.
+    /// pipeline as everything else, built-ins (including PumboPerms) first and
+    /// then PumpkinPIE in one batch per refresh.
     ///
     /// They are rendered **once per player**, against that player as the viewer,
     /// because each one has their own sidebar. A `%player%` line reads back
@@ -2249,40 +2515,35 @@ mod tests {
         );
     }
 
-    /// The two plugins agree on one string, and it is the only thing between them.
+    /// The two plugins agree on one name, and it is what connects them.
     ///
-    /// PumpkinPerm grants `<its own name>:group.<name>` and PumpkinTAB asks the permission
-    /// manager about exactly that. Nothing connects the two at compile time, they are
-    /// separate builds, and the failure is invisible: a mismatch means no player ever
-    /// matches a group, so **everybody falls back to `default` with no error in the
-    /// log**. The host matches node names case-sensitively too, so a case difference
-    /// breaks it the same way.
-    ///
-    /// This is the assertion that would have caught a rename applied to one plugin and
-    /// not the other. It lives in both repos for the same reason.
+    /// PumboPerms answers inter-plugin messages addressed to `pumboperms`, and
+    /// names an inherited group `group.<name>`. A mismatch means no player ever
+    /// matches a group, so **everybody falls back to `default` with no error in
+    /// the log**. PumboPerms' node names are lower case, so the plugin name must
+    /// be the lower-case metadata name too.
     #[test]
-    fn the_permission_plugin_name_is_the_one_pumpkinperm_uses() {
-        assert_eq!(PERM_PLUGIN, "PumpkinPerm");
+    fn the_permission_plugin_name_is_the_one_pumboperms_uses() {
+        assert_eq!(PERM_PLUGIN, "pumboperms");
         assert_eq!(
             Config::default().node_for("admin").as_deref(),
-            Some("PumpkinPerm:group.admin")
+            Some("group.admin")
         );
-        // The namespace the host will accept, character for character.
         assert!(
-            PERM_PLUGIN.starts_with(char::is_uppercase),
-            "the host is case sensitive"
+            PERM_PLUGIN.starts_with(char::is_lowercase),
+            "PumboPerms' metadata name and node namespace are lower case"
         );
         assert!(!PERM_PLUGIN.contains(char::is_whitespace));
     }
 
     #[test]
-    fn the_shipped_groups_point_at_pumpkinperm() {
+    fn the_shipped_groups_point_at_pumboperms_group_nodes() {
         let config = Config::parse(DEFAULT_CONFIG).expect("valid");
         for name in config.groups_by_order() {
             assert_eq!(
                 config.node_for(name).as_deref(),
-                Some(format!("{}:group.{name}", PERM_PLUGIN).as_str()),
-                "{name} does not resolve to the group node of {PERM_PLUGIN}"
+                Some(format!("group.{name}").as_str()),
+                "{name} does not resolve to its PumboPerms group node"
             );
         }
     }
@@ -2309,7 +2570,7 @@ mod tests {
         );
     }
 
-    /// A group prefix would be defined twice - here and in PumpkinPerm - and the two
+    /// A group prefix would be defined twice - here and in PumboPerms - and the two
     /// copies would eventually disagree. PumpkinTAB carries names and nothing else.
     #[test]
     fn a_group_carries_a_name_and_nothing_else() {
@@ -2467,9 +2728,9 @@ mod tests {
 
     /// The shipped tab format works with or without the permission plugin.
     ///
-    /// `%perm_prefix%` needs PumpkinPerm and PumpkinPIE, and an optional plugin that
-    /// is not installed is not a typo. `autohide` removes it when nothing answers it,
-    /// so a server with neither reads `blockrnc` rather than a literal
+    /// `%perm_prefix%` needs PumboPerms, and an optional plugin that is not
+    /// installed is not a typo. `autohide` removes it when nothing answers it, so
+    /// a server without PumboPerms reads `blockrnc` rather than a literal
     /// `%perm_prefix%`.
     ///
     /// That is the one placeholder hidden rather than left as written. Every other
@@ -2496,7 +2757,7 @@ mod tests {
         // for. Compared through the renderer rather than as a string, because the
         // config spells it `%perm_prefix%` and the built-in default is `perm_prefix`;
         // both are the same entry, and what matters is that the shipped pair works
-        // together on a server with neither plugin installed.
+        // together on a server without PumboPerms installed.
         let format = config.tab_list.format.clone();
         let unresolved = format.clone();
         assert_eq!(

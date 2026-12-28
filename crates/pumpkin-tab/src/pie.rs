@@ -206,11 +206,11 @@ pub fn answers(names: &[&String], line: &str) -> BTreeMap<String, String> {
 /// Names the placeholders nothing could answer, at most once per [`REPORT_EVERY`]
 /// batches each.
 ///
-/// This is the difference between "the prefix silently vanished" and something
-/// an admin can grep for. The failure is silent by nature - the text on screen
-/// still reads `%perm_prefix%` and looks like a styling choice - so it has to be
-/// said out loud, and said *bounded*, because a stale config would otherwise
-/// write the same line once per line per refresh forever.
+/// This is the difference between "the placeholder silently vanished" and
+/// something an admin can grep for. The failure is silent by nature - the text
+/// on screen still reads `%some_placeholder%` and looks like a styling choice -
+/// so it has to be said out loud, and said *bounded*, because a stale config would
+/// otherwise write the same line once per line per refresh forever.
 fn report_unresolved(resolved: &[String]) {
     // A set, so a placeholder used in forty lines is one entry and one log line,
     // and sorted, so the report reads the same way twice.
@@ -237,9 +237,9 @@ fn report_unresolved(resolved: &[String]) {
     let listed: Vec<String> = fresh.iter().map(|name| format!("%{name}%")).collect();
     warn!(
         "nothing could answer {}, so {} left in the text as written. Check the spelling, and \
-         check whether the placeholder is meant to come from PumpkinPIE - a %perm_% placeholder \
-         needs PumpkinPerm loaded as well. Each is named at most once every {REPORT_EVERY} \
-         refreshes.",
+         check whether the placeholder is meant to come from PumpkinPIE or from PumboPerms \
+         (PumboPerms placeholders stay as written while it is not loaded). Each is named at \
+         most once every {REPORT_EVERY} refreshes.",
         listed.join(", "),
         if listed.len() == 1 {
             "it is"
@@ -293,8 +293,9 @@ fn report(error: &PieError) {
             if !ONCE.swap(true, std::sync::atomic::Ordering::Relaxed) {
                 warn!(
                     "PumpkinPIE is not loaded, so placeholders this plugin does not answer itself \
-                     are left in the text as written. The built-ins still work; groups, sorting, \
-                     animations, the header and footer are all unaffected."
+                     are left in the text as written. The built-ins and PumboPerms placeholders \
+                     still work; groups, sorting, animations, the header and footer are all \
+                     unaffected."
                 );
             }
         }

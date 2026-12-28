@@ -291,9 +291,7 @@ mod tests {
         let plan = Plan::new(&new);
         assert_eq!(
             plan.foreign,
-            ["eco_balance", "job_level", "perm_group"]
-                .map(str::to_string)
-                .into()
+            ["eco_balance", "job_level"].map(str::to_string).into()
         );
         assert!(plan.nodes.contains("s.t"));
     }

@@ -2,7 +2,7 @@
 //!
 //! `config.yml`, written once on first run from the shipped copy and never
 //! rewritten. There is nothing here a command has to save back: every setting
-//! belongs to the admin, and assignments live in PumpkinPerm. So there is no
+//! belongs to the admin, and assignments live in PumboPerms. So there is no
 //! second config file and no reason to touch this one, which is what keeps its
 //! comments.
 //!
