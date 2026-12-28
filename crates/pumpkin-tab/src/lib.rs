@@ -101,7 +101,7 @@ use std::sync::OnceLock;
 
 use pumpkin_plugin_api::{
     Context, Plugin, PluginMetadata, Result, Server,
-    events::{EventPriority, EventRef, PlayerJoinEvent, PlayerLeaveEvent},
+    events::{EventPriority, EventRef, PlayerJoinEvent, PlayerLeaveEvent, ServerLoadEvent},
     permission::PermissionDefault,
 };
 use tracing::{debug, error, info, warn};
@@ -396,7 +396,14 @@ impl Plugin for PumpkinTAB {
             env!("CARGO_PKG_VERSION")
         );
 
-        // Ticks start once every plugin has loaded. See `chat` for why it has to wait.
+        // Ticks can start while other plugins are still loading, so at startup this waits for
+        // the server to be done. The task covers a load while the server is already running.
+        // See `chat` for why it has to be last.
+        context.register_event_handler::<ServerLoadEvent, _>(
+            OnServerLoad,
+            EventPriority::Normal,
+            false,
+        );
         chat::keep(context);
         pumpkin_plugin_api::scheduler::schedule_delayed_task(1, |_| async { chat::listen() });
         Ok(())
@@ -524,6 +531,15 @@ impl pumpkin_plugin_api::EventHandler<PlayerJoinEvent> for OnJoin {
         // the newcomer everybody's. Soon rather than now: they are not in the player
         // list yet.
         pumpkin_plugin_api::scheduler::schedule_delayed_task(2, tick);
+    }
+}
+
+/// Moves the chat handler behind those of every plugin that loaded.
+struct OnServerLoad;
+
+impl pumpkin_plugin_api::EventHandler<ServerLoadEvent> for OnServerLoad {
+    async fn handle(&self, _server: Server, _event: EventRef<'_, ServerLoadEvent>) {
+        chat::listen();
     }
 }
 
