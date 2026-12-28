@@ -21,6 +21,12 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
+use crate::sections::{
+    ActionBar, BossBarDesign, CLICK_ACTIONS, COLLISIONS, Chat, Entries, FormatDesign,
+    HeaderFooterDesign, JoinQuit, Lenient, NameTags, Objective, PingColors, Replacements,
+    ScoreboardDesign, Time, VISIBILITIES, When,
+};
+
 /// The file name inside the plugin's data folder.
 pub const CONFIG_FILE: &str = "config.yml";
 
@@ -703,6 +709,143 @@ scoreboard:
 # refresh, and `layout:` (needs a per-viewer tab-list name this host lacks).
 "#,
     },
+    Superseded {
+        label: "the default from before name tags, designs and sorting rules",
+        text: r####"header-footer:
+  enabled: true
+  header:
+    - '<dark_gray>&m                                      &r'
+    - '<aqua><bold>✦ YOURSERVER <reset>✦'
+    - '<white>ᴘʟᴀʏ.ʏᴏᴜʀꜱᴇʀᴠᴇʀ.ᴄᴏᴍ'
+    - ''
+  footer:
+    - ''
+    - '<aqua>/ᴅɪꜱᴄᴏʀᴅ /ꜱᴛᴏʀᴇ /ᴠᴏᴛᴇ'
+    - ''
+    - '<#D4D4D4>ᴄᴜʀʀᴇɴᴛʟʏ <white>%online%<#D4D4D4> %condition:players% ᴀʀᴇ ᴄᴏɴɴᴇᴄᴛᴇᴅ'
+
+  disabled-worlds: []
+
+# animations usage example:
+#   - '%animation:logo%' # where logo is the name
+
+tab-list:
+  enabled: true
+  # If you have PIE, you can add more placeholder in the format, such as %ping% or other plugin's expansion.
+  format: '%perm_prefix%%player%'
+  disabled-worlds: []
+
+  # if placeholder cannot resolve, will automatically hide it
+  autohide:
+    - '%perm_prefix%'
+
+# Highest first, and the position IS the sort order.
+groups:
+  - owner
+  - admin
+  - moderator
+  - vip
+  - default
+
+animations:
+  logo: # logo is the name
+    change-interval: 1000
+    texts:
+      - '&d-&3--------------'
+      - '&3-&d-&3-------------'
+      - '&3--&d-&3------------'
+      - '&3---&d-&3-----------'
+      - '&3----&d-&3----------'
+      - '&3-----&d-&3---------'
+      - '&3------&d-&3--------'
+      - '&3-------&d-&3-------'
+      - '&3--------&d-&3------'
+      - '&3---------&d-&3-----'
+      - '&3----------&d-&3----'
+      - '&3-----------&d-&3---'
+      - '&3------------&d-&3--'
+      - '&3-------------&d-&3-'
+      - '&3--------------&d-&3'
+      - '&3-------------&d-&3-'
+      - '&3------------&d-&3--'
+      - '&3-----------&d-&3---'
+      - '&3----------&d-&3----'
+      - '&3---------&d-&3-----'
+      - '&3--------&d-&3------'
+      - '&3-------&d-&3-------'
+      - '&3------&d-&3--------'
+      - '&3-----&d-&3---------'
+      - '&3----&d-&3----------'
+      - '&3---&d-&3-----------'
+      - '&3--&d-&3------------'
+      - '&3-&d-&3-------------'
+
+  barcolors:
+    change-interval: 1000
+    texts:
+      - 'RED'
+      - 'BLUE'
+      - 'GREEN'
+      - 'YELLOW'
+
+# A named test used as %condition:<name>%. Same shape as Java TAB's, except the
+# two answers are `true:` / `false:` where TAB writes `yes:` / `no:`.
+# `conditions:` is a list; two or more need `type: AND` (the default) or `type:
+# OR`. Comparators: >= > <= < = != <- !<- |- !|- -| !-| plus permission:<node>; a
+# non-number side counts as 0. A condition sees only the placeholders above, so a
+# test on %perm_group% compares that literal text.
+#
+# Used by the footer's player/players wording.
+conditions:
+  players:
+    conditions:
+      - '%online%<2'
+    true: 'ᴘʟᴀʏᴇʀ'
+    false: 'ᴘʟᴀʏᴇʀꜱ'
+
+bossbar:
+  enabled: false
+  title: '&b%server_name% &8| &7%online% online'
+  # pink blue red green yellow purple white, or a template.
+  color: '%animation:barcolors%'
+  # 0.0-1.0, then no-division notches6 notches10 notches12 notches20.
+  health: 1.0
+  division: 'no-division'
+  disabled-worlds: []
+
+# <text>||<number format>||<score>, any part optional. '' is a blank row, a line
+# whose placeholders all come back empty is hidden. A client draws at most 15.
+#
+# THE ONE PLACE WITH NO VIEWER. One set of rows serves the whole world, so
+# %player% %ping% %playtime% %group% print as written - which reads as a broken
+# row rather than a typo. Every server-wide placeholder works here. That is why
+# Rank, Balance, Kills, Deaths, Claim and Playtime all carry no value, and why
+# there is no per-player row either - `entry` below is empty on purpose.
+#
+# A plugin that answers any of those rows does so by name: whatever it registers
+# goes here as `%<its-name>%`.
+#
+# Ping is on the tab entry, which does have a viewer. Showing it here as well
+# reads as a repeat rather than a convenience.
+scoreboard:
+  enabled: true
+  title: '<aqua><bold>✦ YOURSERVER <reset>✦'
+  lines:
+    - '<gray>Online: <white>%online%'
+    - ''
+    - '<aqua>| <gray>Rank:'
+    - '<aqua>| <gray>Balance:'
+    - '<aqua>| <gray>Kills:'
+    - '<aqua>| <gray>Deaths:'
+    - '<aqua>| <gray>Claim'
+    - '<aqua>| <gray>Playtime'
+    - ''
+    - '<white>ᴘʟᴀʏ.ʏᴏᴜʀꜱᴇʀᴠᴇʀ.ᴄᴏᴍ'
+  render-type: 'integer'
+  entry: ''
+  disabled-worlds: []
+"####,
+    },
 ];
 
 /// What an on-disk `config.yml` is, relative to what this build ships.
@@ -864,23 +1007,15 @@ pub struct Config {
     #[serde(default = "default_refresh_ticks")]
     pub refresh_interval_ticks: u64,
 
-    /// Accepted and ignored. The clock is gone; this remains so a `config.yml`
-    /// written while it existed still loads.
+    /// Whole hours to add to UTC for `%time%` and `%date%`. `time.offset` wins.
     ///
-    /// There was no way to keep the clock honest on this WIT. The plugin API
-    /// exposes no time call at all (`server.wit` has `get-motd` and `get-tps`),
-    /// `wasi:clocks/timezone` is marked `@unstable` in the wasmtime revision
-    /// Pumpkin pins and the host does not implement it anyway, and the only clock
-    /// a WASI guest has reads UTC. So the offset had to be typed in by hand, and
-    /// every value of it was a guess the admin had to keep current across daylight
-    /// saving. A wrong guess reads as a broken plugin rather than a wrong setting,
-    /// so the feature went rather than ship that.
-    ///
-    /// Serde still accepts the key because removing it would make every config
-    /// written for an earlier build fail to load - `deny_unknown_fields` means an
-    /// unknown key is an error, and these configs exist.
+    /// Typed in by hand because the plugin API has no time call and the clock a WASI
+    /// plugin has reads UTC with no time zone.
     #[serde(default)]
     pub utc_offset_hours: i32,
+
+    /// How `%time%` and `%date%` are written.
+    pub time: Lenient<Time>,
 
     /// The header and footer above and below the list.
     pub header_footer: HeaderFooter,
@@ -919,6 +1054,39 @@ pub struct Config {
 
     /// The sidebar.
     pub scoreboard: Scoreboard,
+
+    /// Tab-list order by something other than the group list. See [`crate::sorting`].
+    pub sorting_rules: Entries<String>,
+
+    /// The text around each name above a player's head.
+    pub name_tags: Lenient<NameTags>,
+
+    /// The number under each name tag.
+    pub belowname: Lenient<Objective>,
+
+    /// The number beside each name in the tab list.
+    pub playerlist_objective: Lenient<Objective>,
+
+    /// The text above the hotbar.
+    pub action_bar: Lenient<ActionBar>,
+
+    /// Text shown in place of a placeholder's value.
+    pub placeholder_replacements: Lenient<Replacements>,
+
+    /// The colours behind `%pingcolor%`.
+    pub ping_colors: Lenient<PingColors>,
+
+    /// Chat, when this plugin writes it.
+    pub chat: Lenient<Chat>,
+
+    /// The messages for joining and leaving.
+    pub join_quit: Lenient<JoinQuit>,
+
+    /// Whether every `conditions:` entry can read PumpkinPIE's placeholders.
+    ///
+    /// Off, because that costs a second message per refresh, and an older config's
+    /// conditions have to go on answering as they did.
+    pub conditions_use_pie: Lenient<bool>,
 }
 
 /// Written out rather than derived, because `derive(Default)` would leave
@@ -938,6 +1106,17 @@ impl Default for Config {
             conditions: crate::render::Conditions::new(),
             bossbar: BossBar::default(),
             scoreboard: Scoreboard::default(),
+            time: Lenient::default(),
+            sorting_rules: Entries::default(),
+            name_tags: Lenient::default(),
+            belowname: Lenient::default(),
+            playerlist_objective: Lenient::default(),
+            action_bar: Lenient::default(),
+            placeholder_replacements: Lenient::default(),
+            ping_colors: Lenient::default(),
+            chat: Lenient::default(),
+            join_quit: Lenient::default(),
+            conditions_use_pie: Lenient::default(),
         }
     }
 }
@@ -1001,7 +1180,308 @@ impl Config {
         if self.bossbar.enabled && !self.bossbar.title.is_empty() {
             out.push(("bossbar.title".to_string(), &self.bossbar.title));
         }
+
+        for design in self.header_footer.designs.iter() {
+            let where_ = design_name("header-footer", &design.name);
+            for lines in [&design.header, &design.footer].into_iter().flatten() {
+                block(&mut out, &where_, lines);
+            }
+        }
+        for design in self.tab_list.designs.iter() {
+            out.push((design_name("tab-list", &design.name), &design.format));
+        }
+        for design in self.scoreboard.designs.iter() {
+            let where_ = design_name("scoreboard", &design.name);
+            block(
+                &mut out,
+                &where_,
+                design.lines.as_deref().unwrap_or_default(),
+            );
+            for text in [&design.title, &design.entry].into_iter().flatten() {
+                out.push((where_.clone(), text));
+            }
+        }
+        if self.bossbar.enabled {
+            out.extend(
+                self.bossbar
+                    .progress
+                    .iter()
+                    .map(|text| ("bossbar.progress".to_string(), text.as_str())),
+            );
+            for design in self.bossbar.designs.iter() {
+                let where_ = design_name("bossbar", &design.name);
+                for text in [&design.title, &design.color, &design.progress]
+                    .into_iter()
+                    .flatten()
+                {
+                    out.push((where_.clone(), text));
+                }
+            }
+        }
+        if self.name_tags.enabled {
+            let tags = &self.name_tags;
+            for text in [&tags.prefix, &tags.suffix, &tags.color] {
+                out.push(("name-tags".to_string(), text));
+            }
+            for design in tags.designs.iter() {
+                let where_ = design_name("name-tags", &design.name);
+                for text in [&design.prefix, &design.suffix, &design.color]
+                    .into_iter()
+                    .flatten()
+                {
+                    out.push((where_.clone(), text));
+                }
+            }
+        }
+        for (where_, objective) in self.objectives() {
+            if objective.enabled {
+                for text in [&objective.title, &objective.value, &objective.display] {
+                    out.push((where_.to_string(), text));
+                }
+            }
+        }
+        if self.action_bar.enabled {
+            out.push(("action-bar.text".to_string(), &self.action_bar.text));
+            for design in self.action_bar.designs.iter() {
+                out.push((design_name("action-bar", &design.name), &design.text));
+            }
+        }
         out
+    }
+
+    /// As [`Self::templates`], for chat and the join and quit messages.
+    pub fn chat_templates(&self) -> Vec<(String, &str)> {
+        let mut out: Vec<(String, &str)> = vec![
+            ("join-quit.join".to_string(), &self.join_quit.join),
+            ("join-quit.quit".to_string(), &self.join_quit.quit),
+        ];
+        if !self.chat.enabled {
+            return out;
+        }
+        let chat = &self.chat;
+        out.push(("chat.format".to_string(), &chat.format));
+        out.push(("chat.name-click".to_string(), &chat.name_click));
+        for line in &chat.name_hover {
+            out.push(("chat.name-hover".to_string(), line));
+        }
+        for design in chat.designs.iter() {
+            let where_ = design_name("chat", &design.name);
+            for text in design
+                .format
+                .iter()
+                .chain(&design.name_click)
+                .chain(design.name_hover.iter().flatten())
+            {
+                out.push((where_.clone(), text));
+            }
+        }
+        out
+    }
+
+    /// As [`Self::whens`], for chat.
+    pub fn chat_whens(&self) -> Vec<(String, &When)> {
+        self.chat
+            .designs
+            .iter()
+            .map(|design| (design_name("chat", &design.name), &design.condition))
+            .collect()
+    }
+
+    fn objectives(&self) -> [(&'static str, &Objective); 2] {
+        [
+            ("belowname", &self.belowname),
+            ("playerlist-objective", &self.playerlist_objective),
+        ]
+    }
+
+    /// Every design's condition, as `(where in the config, the condition)`.
+    pub fn whens(&self) -> Vec<(String, &When)> {
+        fn named<'a, T>(
+            section: &'a str,
+            designs: &'a [T],
+            read: impl Fn(&'a T) -> (&'a str, &'a When) + 'a,
+        ) -> impl Iterator<Item = (String, &'a When)> + 'a {
+            designs.iter().map(move |design| {
+                let (name, when) = read(design);
+                (design_name(section, name), when)
+            })
+        }
+        named("header-footer", &self.header_footer.designs, |design| {
+            (&design.name, &design.condition)
+        })
+        .chain(named("tab-list", &self.tab_list.designs, |design| {
+            (&design.name, &design.condition)
+        }))
+        .chain(named("scoreboard", &self.scoreboard.designs, |design| {
+            (&design.name, &design.condition)
+        }))
+        .chain(named("bossbar", &self.bossbar.designs, |design| {
+            (&design.name, &design.condition)
+        }))
+        .chain(named("name-tags", &self.name_tags.designs, |design| {
+            (&design.name, &design.condition)
+        }))
+        .chain(named("action-bar", &self.action_bar.designs, |design| {
+            (&design.name, &design.condition)
+        }))
+        .collect()
+    }
+
+    /// What is wrong with the sections in [`crate::sections`].
+    fn section_problems(&self) -> Vec<String> {
+        let mut problems = Vec::new();
+
+        for (section, problem) in [
+            ("time", &self.time.problem),
+            ("name-tags", &self.name_tags.problem),
+            ("belowname", &self.belowname.problem),
+            ("playerlist-objective", &self.playerlist_objective.problem),
+            ("action-bar", &self.action_bar.problem),
+            (
+                "placeholder-replacements",
+                &self.placeholder_replacements.problem,
+            ),
+            ("ping-colors", &self.ping_colors.problem),
+            ("chat", &self.chat.problem),
+            ("join-quit", &self.join_quit.problem),
+            ("conditions-use-pie", &self.conditions_use_pie.problem),
+        ] {
+            if let Some(problem) = problem {
+                problems.push(format!("{section} is ignored: {problem}"));
+            }
+        }
+        for (section, found) in [
+            ("sorting-rules", &self.sorting_rules.problems),
+            (
+                "header-footer.designs",
+                &self.header_footer.designs.problems,
+            ),
+            ("tab-list.designs", &self.tab_list.designs.problems),
+            ("scoreboard.designs", &self.scoreboard.designs.problems),
+            ("bossbar.designs", &self.bossbar.designs.problems),
+            ("name-tags.designs", &self.name_tags.designs.problems),
+            ("action-bar.designs", &self.action_bar.designs.problems),
+            ("chat.designs", &self.chat.designs.problems),
+        ] {
+            problems.extend(found.iter().map(|problem| format!("{section}: {problem}")));
+        }
+        for problem in crate::sorting::rules(&self.sorting_rules).1 {
+            problems.push(format!("sorting-rules: {problem}"));
+        }
+        for (where_, when) in self.whens().into_iter().chain(self.chat_whens()) {
+            for problem in crate::condition::problems(self, when) {
+                problems.push(format!("{where_}: {problem}"));
+            }
+        }
+
+        if !self.time.offset.trim().is_empty() && self.time.offset_minutes().is_none() {
+            problems.push(format!(
+                "time.offset is '{}'; expected hours from UTC such as '+07:00', so \
+                 utc-offset-hours is used",
+                self.time.offset
+            ));
+        }
+        for design in self.scoreboard.designs.iter() {
+            let where_ = design_name("scoreboard", &design.name);
+            let lines = design.lines.as_ref().map_or(0, Vec::len);
+            if lines > VISIBLE_LINES {
+                problems.push(format!(
+                    "{where_} has {lines} lines, but a client only shows the top {VISIBLE_LINES}"
+                ));
+            }
+        }
+        if self.bossbar.enabled {
+            for design in self.bossbar.designs.iter() {
+                let merged = BossBar {
+                    enabled: true,
+                    health: design.health.unwrap_or(self.bossbar.health),
+                    division: design
+                        .division
+                        .clone()
+                        .unwrap_or_else(|| self.bossbar.division.clone()),
+                    ..BossBar::default()
+                };
+                if let Some(problem) = merged.problem() {
+                    problems.push(format!(
+                        "{}: {problem}",
+                        design_name("bossbar", &design.name)
+                    ));
+                }
+            }
+        }
+        if self.name_tags.enabled {
+            let tags = &self.name_tags;
+            let mut choice = |where_: &str, key: &str, value: &str, allowed: [&str; 4]| {
+                if !allowed.contains(&value.trim()) {
+                    problems.push(format!(
+                        "{where_}: {key} is '{value}'; expected one of {}, so 'always' is used",
+                        allowed.join(", ")
+                    ));
+                }
+            };
+            choice("name-tags", "visibility", &tags.visibility, VISIBILITIES);
+            choice("name-tags", "collision", &tags.collision, COLLISIONS);
+            for design in tags.designs.iter() {
+                let where_ = design_name("name-tags", &design.name);
+                if let Some(value) = &design.visibility {
+                    choice(&where_, "visibility", value, VISIBILITIES);
+                }
+                if let Some(value) = &design.collision {
+                    choice(&where_, "collision", value, COLLISIONS);
+                }
+            }
+        }
+        for (where_, objective) in self.objectives() {
+            if objective.enabled && !matches!(objective.render_type.as_str(), "integer" | "hearts")
+            {
+                problems.push(format!(
+                    "{where_}: render-type is '{}'; expected integer or hearts",
+                    objective.render_type
+                ));
+            }
+        }
+        if self.chat.enabled {
+            let chat = &self.chat;
+            let main = (
+                "chat".to_string(),
+                Some(&chat.format),
+                Some(&chat.name_click),
+            );
+            let designs = chat.designs.iter().map(|design| {
+                (
+                    design_name("chat", &design.name),
+                    design.format.as_ref(),
+                    design.name_click.as_ref(),
+                )
+            });
+            for (where_, format, click) in std::iter::once(main).chain(designs) {
+                if format.is_some_and(|format| !format.contains("%message%")) {
+                    problems.push(format!(
+                        "{where_}: format has no %message%, so nobody sees what was written"
+                    ));
+                }
+                let Some(click) = click.filter(|click| !click.is_empty()) else {
+                    continue;
+                };
+                let action = click.split_once(':').map_or("", |(action, _)| action);
+                if !CLICK_ACTIONS.contains(&action) {
+                    problems.push(format!(
+                        "{where_}: name-click is '{click}'; expected {}, then ':' and the value",
+                        CLICK_ACTIONS.join(", ")
+                    ));
+                }
+            }
+        }
+        if self.action_bar.enabled && self.action_bar.interval_ticks != self.action_bar.ticks() {
+            problems.push(format!(
+                "action-bar.interval-ticks is {}, changed to {}: slower than {} and the text \
+                 fades between updates",
+                self.action_bar.interval_ticks,
+                self.action_bar.ticks(),
+                crate::sections::MAX_ACTION_BAR_TICKS
+            ));
+        }
+        problems
     }
 
     /// The groups a player can qualify for, highest first, in configured order.
@@ -1041,7 +1521,7 @@ impl Config {
         // Every template, checked for a tag that does not exist. Cheap, and it
         // catches the one mistake that is otherwise invisible: a colour spelled
         // slightly wrong is left on screen as literal `<gray8>`.
-        for (where_, template) in self.templates() {
+        for (where_, template) in self.templates().into_iter().chain(self.chat_templates()) {
             for tag in crate::text::unknown_tags(template) {
                 problems.push(format!(
                     "{where_}: '<{tag}>' is not a tag, so it shows as text"
@@ -1053,7 +1533,7 @@ impl Config {
         // reference that is invisible in game: the placeholder is left on screen
         // looking exactly like any other mistyped name, and the section that would
         // explain it may be several hundred lines further down the file.
-        for (where_, template) in self.templates() {
+        for (where_, template) in self.templates().into_iter().chain(self.chat_templates()) {
             for name in crate::render::placeholder_names(template) {
                 let Some(wanted) = name.strip_prefix(crate::render::CONDITION_PREFIX) else {
                     continue;
@@ -1168,13 +1648,23 @@ impl Config {
                 self.scoreboard.render_type
             ));
         }
+        problems.extend(self.section_problems());
 
         problems
     }
 }
 
+/// How a problem names one entry of a section's `designs:`.
+fn design_name(section: &str, name: &str) -> String {
+    if name.is_empty() {
+        format!("{section}.designs")
+    } else {
+        format!("{section}.designs '{name}'")
+    }
+}
+
 /// The header above and the footer below the list.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default, rename_all = "kebab-case", deny_unknown_fields)]
 pub struct HeaderFooter {
     /// Whether to push a header and footer at all.
@@ -1185,6 +1675,8 @@ pub struct HeaderFooter {
     pub footer: Vec<String>,
     /// Worlds to leave alone. Empty means every world.
     pub disabled_worlds: Vec<String>,
+    /// Other designs for some players. The first whose condition holds wins.
+    pub designs: Entries<HeaderFooterDesign>,
 }
 
 impl Default for HeaderFooter {
@@ -1194,6 +1686,7 @@ impl Default for HeaderFooter {
             header: Vec::new(),
             footer: Vec::new(),
             disabled_worlds: Vec::new(),
+            designs: Entries::default(),
         }
     }
 }
@@ -1225,7 +1718,7 @@ impl HeaderFooter {
 pub const DEFAULT_AUTOHIDE: [&str; 1] = ["perm_prefix"];
 
 /// Each player's own entry in the list.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default, rename_all = "kebab-case", deny_unknown_fields)]
 pub struct TabList {
     /// Whether to set anyone's tab list name.
@@ -1244,6 +1737,8 @@ pub struct TabList {
     pub prefix_optional: Option<bool>,
     /// Worlds to leave alone. Empty means every world.
     pub disabled_worlds: Vec<String>,
+    /// Other designs for some players. The first whose condition holds wins.
+    pub designs: Entries<FormatDesign>,
 }
 
 fn default_autohide() -> Vec<String> {
@@ -1261,6 +1756,7 @@ impl Default for TabList {
             autohide: default_autohide(),
             prefix_optional: None,
             disabled_worlds: Vec::new(),
+            designs: Entries::default(),
         }
     }
 }
@@ -1381,6 +1877,12 @@ pub struct BossBar {
     pub division: String,
     /// Worlds to leave alone. Empty means every world.
     pub disabled_worlds: Vec<String>,
+    /// How full the bar is, as a template: a percentage, or `a/b`. Beats `health`.
+    pub progress: Option<String>,
+    /// Whether every player gets a bar of their own, so its text can be about them.
+    pub per_player: bool,
+    /// Other designs for some players. The first whose condition holds wins.
+    pub designs: Entries<BossBarDesign>,
 }
 
 impl Default for BossBar {
@@ -1392,6 +1894,9 @@ impl Default for BossBar {
             health: 1.0,
             division: "no-division".to_string(),
             disabled_worlds: Vec::new(),
+            progress: None,
+            per_player: false,
+            designs: Entries::default(),
         }
     }
 }
@@ -1488,6 +1993,8 @@ pub struct Scoreboard {
     pub entry: Option<String>,
     /// Worlds to leave alone. Empty means every world.
     pub disabled_worlds: Vec<String>,
+    /// Other designs for some players. The first whose condition holds wins.
+    pub designs: Entries<ScoreboardDesign>,
 }
 
 impl Default for Scoreboard {
@@ -1499,6 +2006,7 @@ impl Default for Scoreboard {
             lines: Vec::new(),
             entry: None,
             disabled_worlds: Vec::new(),
+            designs: Entries::default(),
         }
     }
 }
@@ -1585,7 +2093,7 @@ mod tests {
             );
             // One edited comment is enough. This is the whole safety argument, so
             // it is checked against a real superseded file rather than a stub.
-            let edited = old.text.replace("# Placeholders", "# placeholders");
+            let edited = old.text.replacen("# ", "#  ", 1);
             assert_ne!(edited, old.text, "the edit did not apply");
             assert_eq!(
                 classify(&edited),

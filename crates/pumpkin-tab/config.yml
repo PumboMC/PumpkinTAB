@@ -103,17 +103,9 @@ bossbar:
 # <text>||<number format>||<score>, any part optional. '' is a blank row, a line
 # whose placeholders all come back empty is hidden. A client draws at most 15.
 #
-# THE ONE PLACE WITH NO VIEWER. One set of rows serves the whole world, so
-# %player% %ping% %playtime% %group% print as written - which reads as a broken
-# row rather than a typo. Every server-wide placeholder works here. That is why
-# Rank, Balance, Kills, Deaths, Claim and Playtime all carry no value, and why
-# there is no per-player row either - `entry` below is empty on purpose.
-#
-# A plugin that answers any of those rows does so by name: whatever it registers
-# goes here as `%<its-name>%`.
-#
-# Ping is on the tab entry, which does have a viewer. Showing it here as well
-# reads as a repeat rather than a convenience.
+# Every player has a sidebar of their own, so %player%, %ping% and %group% work here.
+# Rank, Balance, Kills, Deaths, Claim and Playtime carry no value because this plugin
+# does not know them: put the placeholder of the plugin that does after each one.
 scoreboard:
   enabled: true
   title: '<aqua><bold>✦ YOURSERVER <reset>✦'
@@ -131,3 +123,134 @@ scoreboard:
   render-type: 'integer'
   entry: ''
   disabled-worlds: []
+
+# ---------------------------------------------------------------------------------
+# Everything below is off, or changes nothing, until you edit it.
+#
+# `designs:` works in header-footer, tab-list, scoreboard, bossbar, name-tags,
+# action-bar and chat. It is a list, the first entry whose condition holds is used, and what
+# an entry leaves out comes from the section itself:
+#
+#   scoreboard:
+#     designs:
+#       - name: staff                  # for /tab scoreboard show staff
+#         condition: 'group:owner,admin'
+#         title: '&cStaff'
+#         lines: ['&7TPS &f%tps%']
+#
+# A condition is `world:lobby,arena*`, `group:vip`, `permission:my.node`, the name of
+# an entry in `conditions:`, or a comparison like `%health%<5`. `!` in front of the
+# first two or a name turns it around. `;` or a list means all of them.
+#
+# `%name|text%` shows `text` when %name% has no value.
+# ---------------------------------------------------------------------------------
+
+# Tab-list order. Each rule only decides what the ones above it left equal. Empty
+# sorts by `groups`. One of each:
+#   'GROUPS:owner,admin|vip,default'     | puts groups on the same level
+#   'PERMISSIONS:my.first,my.second'
+#   'PLACEHOLDER:%world%:lobby,arena'
+#   'PLACEHOLDER_A_TO_Z:%player%'        and Z_TO_A
+#   'PLACEHOLDER_HIGH_TO_LOW:%ping%'     and LOW_TO_HIGH
+sorting-rules: []
+
+# The text around the name above a player's head. The name itself takes one of the
+# sixteen named colours: `color`, or the colour the prefix ends in.
+# visibility: always never hide-for-other-teams hide-for-own-team
+# collision:  always never push-other-teams push-own-team
+name-tags:
+  enabled: false
+  prefix: '%perm_prefix%'
+  suffix: ''
+  color: ''
+  visibility: 'always'
+  collision: 'always'
+  # true: also replaces the tag of a player who is in a /team team.
+  override-teams: false
+  disabled-worlds: []
+
+# A number under each name tag. `display` replaces the number with text.
+belowname:
+  enabled: false
+  title: '&cHP'
+  value: '%health%'
+  display: ''
+  render-type: 'integer'
+  disabled-worlds: []
+
+# A number beside each name in the tab list.
+playerlist-objective:
+  enabled: false
+  value: '%health%'
+  display: ''
+  # integer or hearts.
+  render-type: 'hearts'
+  disabled-worlds: []
+
+# The line above the hotbar. At most 30 ticks apart, or the client fades it out.
+action-bar:
+  enabled: false
+  interval-ticks: 20
+  text: '&7%world% &8| &7%x% %y% %z%'
+  disabled-worlds: []
+
+# Shows something else in place of a value. A key is a value, a range or `else`, and
+# %value% is what it was:
+#   gamemode: {creative: '&bC', else: ''}
+#   ping: {0-80: '&a%value%', else: '&c%value%'}
+placeholder-replacements: {}
+
+# The colours of %pingcolor% and %coloredping%, up to and including each ping.
+ping-colors:
+  up-to:
+    80: '&a'
+    160: '&e'
+    300: '&6'
+  above: '&c'
+
+# %time% and %date%. The server gives plugins no time zone, so set the offset by hand.
+time:
+  offset: '+00:00'
+  time-format: 'HH:mm:ss'
+  date-format: 'yyyy-MM-dd'
+
+# Chat. While this is off the server writes chat itself. An entry in `designs:` can
+# change format, name-hover and name-click.
+chat:
+  enabled: false
+  # %message% is what was written, %scope% the tag from `local`. The rest is resolved for
+  # the sender. Players' own colours need PumpkinTAB:chat.color, chat.format, chat.hex.
+  format: '%perm_prefix%%player%&7: &f%message%'
+  # Shown over the name, one entry per line. [] shows nothing.
+  name-hover:
+    - '&7Click to message &f%player%'
+  # suggest_command run_command open_url copy_to_clipboard, or '' for nothing.
+  name-click: 'suggest_command:/msg %player% '
+  # true: a message only reaches the sender's world.
+  per-world: false
+  # Sent back when a local or per-world message reached nobody. '' sends nothing.
+  nobody-heard: '&7Nobody heard you.'
+  local:
+    # Blocks a message carries. 0 is off, and everybody reads everything.
+    radius: 0
+    # A message that starts with this reaches everybody anyway.
+    global-prefix: '!'
+    local-tag: ''
+    global-tag: ''
+  links:
+    enabled: true
+    format: '<underlined>%link%'
+  # Only the player who is named sees the highlight and hears the sound.
+  mentions:
+    enabled: true
+    format: '<yellow>%mention%'
+    sound: 'minecraft:entity.experience_orb.pickup'
+  designs: []
+
+# '' keeps the server's own message. Works with chat off.
+join-quit:
+  join: ''
+  quit: ''
+
+# true: entries in `conditions:` can read PumpkinPIE placeholders too.
+conditions-use-pie: false
