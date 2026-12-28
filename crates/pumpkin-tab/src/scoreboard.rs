@@ -2,99 +2,31 @@
 //!
 //! ## Every viewer has their own board
 //!
-//! The board is obtained from `java-player.get-scoreboard`, not
-//! `world.get-scoreboard`. The host backs that with a `ScoreboardProvider::Player`
-//! (`wasm_host/wit/v0_1/scoreboard.rs`), which lazily creates a `Scoreboard` per
-//! player on first write and routes every objective, score and team through it.
+//! The board comes from `java-player.get-scoreboard`, which belongs to one player. So
+//! the title and the `lines:` are resolved **once per player, with that player as the
+//! viewer**, and `%player%`, `%ping%` and `%group%` answer with the reader's own values.
 //!
-//! That is the whole difference, and it is what makes a sidebar worth having:
-//! because each board belongs to one reader, a `lines:` entry is resolved **once
-//! per player, with that player as the viewer**. So `%player%`, `%ping%` and
-//! `%group%` answer with the reader's own values, and the same configured line
-//! reads back differently to everybody who sees it.
+//! ## How a free-form line is built
 //!
-//! ## Lines are shared, so they cannot use a per-player placeholder
+//! A sidebar row is `<team prefix><entry name><team suffix><number>`. The prefix and the
+//! number format are `text-component`s, so they can be anything; the entry name is a
+//! plain string that the host stores and echoes without looking up any player.
 //!
-//! **Superseded - see above.** Lines are no longer rendered once for everybody.
-//! They are queued per player and written to that player's own board, so every
-//! placeholder resolves for the reader.
+//! That is what makes `lines:` expressible: one team per line, the rendered line as the
+//! team prefix, and an invisible key as the entry name. The key is two `§` codes
+//! carrying the line number plus a reset, which the client consumes rather than draws.
+//! See [`line_key`] for why it is codes and not characters.
 //!
-//! ## What the WIT actually allows, and how a free-form line is built
-//!
-//! A sidebar row is `<team prefix><entry name><team suffix><number>`, and each
-//! part comes from somewhere different:
-//!
-//! - the **entry name** is a plain `string`, so it carries no colour of its own;
-//! - the **team prefix and suffix** are `text-component`s, so they can be
-//!   anything, colour included;
-//! - the **number format** is a `text-component` too (`number-format` is a
-//!   variant with a `fixed(text-component)` case).
-//!
-//! The entry looks like it has to be a real player, because the WIT calls the
-//! field `player-name`. It does not have to be. The host's `add_player_to_team`
-//! is a `team.players.push(player)` and a packet, with no lookup of any entity
-//! (`world/scoreboard.rs:553`, and the `team.players.push` at `:578`) - the name
-//! is stored and echoed verbatim. So a team can be built around **any string
-//! at all**.
-//!
-//! That is what makes `lines:` expressible: one team per line, the rendered line
-//! as the team prefix, and an invisible key in the team as the entry name. The key
-//! is two `§`-formatting codes carrying the line number plus a reset, which the
-//! client parses and consumes rather than draws. See `line_key`, which spells
-//! out why it is codes and not characters - the scoreboard is keyed by
-//! `(entry name, objective)`, so two lines that rendered the same text have to
-//! stay two rows.
-//!
-//! **The invisible key is the one thing here that has not been seen on a real
-//! client.** It is verified against the host source, not against a rendering, and
-//! there is no config key for it: `line_key` is one function and its encoding is
-//! TAB's, so a client that ever did draw it is a change to that function rather
-//! than to a setting.
-//!
-//! ## Rows for players still exist, and carry the rank
-//!
-//! One row per online player, with the right-hand text as the score's
-//! `number-format`. The team also carries the prefix above the player's name tag,
-//! which is what a rank prefix is for.
-//!
-//! ## Lines are shared, so they cannot use a per-player placeholder
-//!
-//! The sidebar is the **world** scoreboard, which one set of rows serves every
-//! viewer. So a line's `%player%`, `%ping%` and `%group%` have no viewer to
-//! resolve against and are left in the text as written. Everything viewerless -
-//! `%online%`, `%tps%`, `%world%`, the clock - works, and those are what the
-//! shipped defaults use.
-//!
-//! ## The `player-list` slot is never touched
-//!
-//! In vanilla the `player-list` display slot wins over the tab list. Two features
-//! setting it would toggle each other off every refresh, so the sidebar uses
-//! `sidebar` and nothing else ever claims `player-list`.
-//!
-//! ## The handle is obtained once
-//!
-//! `java-player.get-scoreboard` pushes a **new** entry into the plugin's resource
-//! table on every call - the host's arm calls `add_scoreboard`, which is a
-//! `resource_table.push` - and nothing reuses one, so calling it per refresh would
-//! grow that table for as long as the server is up. One is taken when the player
-//! is first seen and kept, and dropped when they leave, which is what returns the
-//! entry: wit-bindgen gives an owned handle a `Drop` that calls the host's
-//! `[resource-drop]scoreboard`.
+//! What is here only describes the rows. [`crate::board`] sends them.
 
 use std::collections::BTreeSet;
 
 use pumpkin_plugin_api::{
     common::NamedColor,
-    player::Player,
-    scoreboard::{
-        CollisionRule, DisplaySlot, NametagVisibility, NumberFormat, RenderType, Scoreboard,
-        TeamSettings,
-    },
-    text::TextComponent,
+    scoreboard::{CollisionRule, NametagVisibility, RenderType},
 };
-use tracing::warn;
 
-use crate::{config::Scoreboard as ScoreboardConfig, render::View, text};
+use crate::board::{Layer, Objective, Right, Slot, Team, Text};
 
 /// The objective's name, as the host stores it.
 ///
@@ -102,44 +34,11 @@ use crate::{config::Scoreboard as ScoreboardConfig, render::View, text};
 /// name shows up in every vanilla `/scoreboard objectives` listing.
 pub const OBJECTIVE: &str = "pumpkintab";
 
-/// A team's prefix, suffix, a line's text or a number format, as a component.
-///
-/// Every one of those five is a `text-component` on this WIT - the team prefix
-/// and suffix on `TeamSettings`, the number format as `NumberFormat::Fixed` -
-/// and all five come through here, so there is one place that knows how a
-/// rendered line becomes a component and not four.
-///
-/// It is [`text::component`] rather than a legacy string: the sidebar's fixed
-/// lines are the one place a `<gradient:…>` or a `<click:…>` in a `lines:` entry
-/// could actually reach a client, and neither survives `&` codes. See
-/// [`crate::tab::component`] for the same switch on the tab list.
-pub fn prefix_component(value: &str) -> TextComponent {
-    text::component(value)
-}
-
 /// The host render type for a configured name, defaulting to `integer`.
 pub fn render_type(name: &str) -> RenderType {
     match name.trim().to_ascii_lowercase().as_str() {
         "hearts" => RenderType::Hearts,
         _ => RenderType::Integer,
-    }
-}
-
-/// The team settings for a group.
-///
-/// `nametag-visibility: always` and `collision-rule: always` on purpose: this team
-/// is how a player gets their rank prefix above their head, and either of the
-/// alternatives would silently take it away.
-pub fn team_settings(prefix: &str, suffix: &str) -> TeamSettings {
-    TeamSettings {
-        display_name: TextComponent::text("PumpkinTAB"),
-        friendly_fire: false,
-        see_friendly_invisibles: false,
-        nametag_visibility: NametagVisibility::Always,
-        collision_rule: CollisionRule::Always,
-        color: NamedColor::White,
-        prefix: prefix_component(prefix),
-        suffix: prefix_component(suffix),
     }
 }
 
@@ -241,235 +140,75 @@ pub fn line_score(line: &Line<'_>, index: usize, total: usize) -> i32 {
 ///
 /// Hidden when it resolved to nothing and was not written as a spacer. TAB does the
 /// same, so a conditional line can drop out and take its row with it.
-pub fn line_is_visible(line: &Line<'_>, rendered_text: &str, rendered_right: &str) -> bool {
-    line.spacer || !rendered_text.is_empty() || !rendered_right.is_empty()
+pub fn is_visible(spacer: bool, rendered_text: &str, rendered_right: &str) -> bool {
+    spacer || !rendered_text.is_empty() || !rendered_right.is_empty()
 }
 
-/// The team settings for a fixed line: the line's own text as the prefix.
-///
-/// `nametag-visibility: never` and `collision-rule: never`, matching TAB: no real
-/// player is ever in one of these teams, and `always` would be a live setting on a
-/// team that must never touch anybody.
-pub fn line_settings(rendered: &str) -> TeamSettings {
-    TeamSettings {
-        display_name: TextComponent::text("PumpkinTAB line"),
-        friendly_fire: false,
-        see_friendly_invisibles: false,
-        nametag_visibility: NametagVisibility::Never,
-        collision_rule: CollisionRule::Never,
-        color: NamedColor::White,
-        prefix: prefix_component(rendered),
-        suffix: TextComponent::text(""),
-    }
+/// One line that is on the board this refresh.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Shown {
+    /// Its position in `lines:`, which its row's key is made from.
+    pub index: usize,
+    pub text: String,
+    pub right: String,
+    pub score: i32,
 }
 
-/// Creates or updates the objective and the teams, and puts it in the sidebar slot.
+/// One viewer's sidebar, as the part of their board it is.
 ///
-/// **Idempotent, deliberately.** A `/tab reload` calls this again, and the host
-/// makes both halves of the naive version misbehave: `add_team` warns and returns
-/// without touching an existing team (`world/scoreboard.rs:481`), so a group's
-/// settings would never change, and `remove-objective` followed by `add-objective`
-/// makes every client's sidebar blink out for a moment.
-///
-/// So the board is asked what it already has - `get-teams` for the teams - and
-/// each piece is updated in place if it is there and created if it is not.
-///
-/// The one thing that cannot be asked is whether the objective exists, because
-/// there is no getter for it. `exists` is that answer, tracked by the caller: a
-/// first build removes the objective before adding it, because the world scoreboard
-/// is saved with the level and a previous run of the server may have left one
-/// behind, and every later build updates it in place.
-///
-/// Also clears line teams left by a longer previous `lines:`, because a reload
-/// that removes a line would otherwise leave its row on the board forever.
-///
-/// Returns the group teams that exist, and whether the objective is now present.
-pub fn create(
-    board: &Scoreboard,
-    config: &ScoreboardConfig,
-    view: &View<'_>,
-    previous_lines: usize,
-    exists: bool,
-) -> Created {
-    let mut teams = BTreeSet::new();
-    if !config.enabled {
-        return Created {
-            teams,
-            objective_exists: exists,
-        };
-    }
-
-    // Drop the rows a shorter config no longer has, before the new ones, so a
-    // shrink does not leave orphaned teams and rows behind.
-    for index in config.lines.len()..previous_lines {
-        board.remove_score(&line_key(index), OBJECTIVE);
-        board.remove_team(&line_team(index));
-    }
-
-    let heading = title(config, view);
-    let render = render_type(&config.render_type);
-    if exists {
-        board.update_objective(OBJECTIVE, heading, render, Some(NumberFormat::Blank));
-    } else {
-        // Clears anything a previous run of the server left in the level data.
-        board.remove_objective(OBJECTIVE);
-        board.add_objective(OBJECTIVE, heading, render, Some(NumberFormat::Blank));
-    }
-    board.set_display_slot(DisplaySlot::Sidebar, OBJECTIVE);
-
-    // What the board already has, so each team is updated rather than
-    // re-created. Asked once: it is a resource call, and the list cannot change
-    // underneath the loop below.
-    let mut present: BTreeSet<String> = board.get_teams().into_iter().collect();
-    let mut put = |board: &Scoreboard, name: &str, settings: TeamSettings| {
-        if present.contains(name) {
-            board.update_team(name, settings);
+/// `entry` is the row with the viewer's own name and the text beside it.
+pub fn layer(
+    title: String,
+    hearts: bool,
+    lines: Vec<Shown>,
+    entry: Option<(&str, String)>,
+) -> Layer {
+    let mut layer = Layer::default();
+    layer.objectives.insert(
+        OBJECTIVE.to_string(),
+        Objective {
+            title,
+            hearts,
+            blank: true,
+        },
+    );
+    layer.slots.insert(Slot::Sidebar, OBJECTIVE.to_string());
+    for line in lines {
+        let key = line_key(line.index);
+        let right = if line.right.trim().is_empty() {
+            Right::Blank
         } else {
-            board.create_team(name, settings);
-            present.insert(name.to_string());
-        }
-    };
-
-    // One team per group, and one for the fallback, so a player's previous team
-    // can be removed when they change group. Their prefixes are empty: PumpkinTAB
-    // does not know what any group's prefix is, because the prefix belongs to
-    // PumpkinPerm and reaches the tab list as `%perm_prefix%`.
-    for name in view.config.groups_by_order() {
-        put(board, name, team_settings("", ""));
-        teams.insert(name.clone());
+            Right::Fixed(line.right)
+        };
+        layer
+            .scores
+            .insert((OBJECTIVE.to_string(), key.clone()), (line.score, right));
+        layer.teams.insert(
+            line_team(line.index),
+            Team {
+                members: BTreeSet::from([key]),
+                prefix: Text::Template(line.text),
+                suffix: Text::Template(String::new()),
+                color: NamedColor::White,
+                // As TAB does: nobody is ever in this team, so nothing about it may
+                // touch a real player.
+                visibility: NametagVisibility::Never,
+                collision: CollisionRule::Never,
+                friendly_fire: false,
+                see_invisibles: false,
+                yields: false,
+            },
+        );
     }
-    let fallback = crate::config::DEFAULT_GROUP;
-    put(board, fallback, team_settings("", ""));
-    teams.insert(fallback.to_string());
-
-    // One team per fixed line, carrying that line's rendered text as its prefix.
-    // The text itself is written each refresh by [`set_line`], so the team is
-    // created empty here and only its existence matters.
-    for index in 0..config.lines.len() {
-        let team = line_team(index);
-        put(board, &team, line_settings(""));
-        board.add_player_to_team(&team, &line_key(index));
+    // No row at all without a value: a row draws its entry name, which here is the
+    // player's own.
+    if let Some((name, right)) = entry.filter(|(_, right)| !right.trim().is_empty()) {
+        layer.scores.insert(
+            (OBJECTIVE.to_string(), name.to_string()),
+            (player_value(0, 0, 1), Right::Fixed(right)),
+        );
     }
-
-    Created {
-        teams,
-        objective_exists: true,
-    }
-}
-
-/// What [`create`] built.
-pub struct Created {
-    /// The group teams, for [`assign_team`] to work against.
-    pub teams: BTreeSet<String>,
-    /// Whether the objective is now on the board, to pass back next time.
-    pub objective_exists: bool,
-}
-
-/// Writes one fixed line's row.
-///
-/// `rendered_text` goes into the team prefix and `rendered_right` into the score's
-/// number format, which is how TAB's `<text>||<number format>` reaches the screen.
-///
-/// The team is updated rather than recreated because `add_team` refuses to touch an
-/// existing team, and the row's key is derived from the line's position so the
-/// entry name never has to change.
-pub fn set_line(
-    board: &Scoreboard,
-    index: usize,
-    value: i32,
-    rendered_text: &str,
-    rendered_right: &str,
-) {
-    let team = line_team(index);
-    let entry = line_key(index);
-    board.update_team(&team, line_settings(rendered_text));
-    // **Every time, not once at build.** The host's `update_team` writes a fresh
-    // `Team` built from the WIT's `TeamSettings`, which has no member list, over
-    // the one it stored (`world/scoreboard.rs:534`), and sends `TeamMethod::Update`
-    // with `players: []` (`:531`). So the entry carrying this row is dropped from
-    // its team on the very first refresh and the prefix - which is where all of
-    // this line's text lives - stops being applied.
-    //
-    // That is why the labels used to disappear while the numbers stayed: a
-    // number format rides on the score, and it survives; the text is a team
-    // prefix, and it did not. `add_player_to_team` is idempotent here because the
-    // host returns early when the entry is already a member
-    // (`world/scoreboard.rs:567`) - which is what stops this costing a packet per
-    // player per refresh.
-    board.add_player_to_team(&team, &entry);
-    let right = if rendered_right.trim().is_empty() {
-        Some(NumberFormat::Blank)
-    } else {
-        Some(NumberFormat::Fixed(prefix_component(rendered_right)))
-    };
-    board.update_score(&entry, OBJECTIVE, value, right);
-}
-
-/// Removes one line's row, for a line that resolved to nothing this refresh.
-pub fn hide_line(board: &Scoreboard, index: usize) {
-    board.remove_score(&line_key(index), OBJECTIVE);
-}
-
-/// Clears one line's row, used when a world stops being shown to a player.
-pub fn clear_line(board: &Scoreboard, index: usize) {
-    board.remove_score(&line_key(index), OBJECTIVE);
-}
-
-/// The objective's title, resolved.
-pub fn title(config: &ScoreboardConfig, view: &View<'_>) -> TextComponent {
-    let resolved = crate::render::render_locally(view, &config.title);
-    prefix_component(&resolved)
-}
-
-/// Puts `player` in their group's team, removing them from whichever team the
-/// plugin put them in before.
-///
-/// The tracking set is what makes that possible: the host has no "which team is
-/// this player in, as set by me" question, and adding a player to a second team
-/// without removing them from the first leaves the client to pick.
-pub fn assign_team(board: &Scoreboard, teams: &BTreeSet<String>, player: &Player, group: &str) {
-    if !teams.contains(group) {
-        // The group was renamed or removed by a `/tab reload`, so the team does
-        // not exist. Say so once rather than writing to a name that is not there.
-        warn!("no PumpkinTAB team for group '{group}'; the sidebar row will show the bare name");
-        return;
-    }
-    let name = player.get_name();
-    for other in teams {
-        if other != group {
-            board.remove_player_from_team(other, &name);
-        }
-    }
-    board.add_player_to_team(group, &name);
-}
-
-/// Writes one row: the player's score, and the text on its right.
-///
-/// The score value is what orders the rows, and the client shows the highest
-/// first, so the caller passes a descending value. `number-format` is per call,
-/// which is what lets a row show `%ping%ms` on the right while another shows
-/// nothing at all.
-pub fn set_row(board: &Scoreboard, player: &str, value: i32, right: Option<&str>) {
-    let number_format = match right {
-        // `Blank` rather than `None`: `None` means "no override", which would
-        // leave whatever the objective was created with in place.
-        Some(text) => Some(NumberFormat::Fixed(prefix_component(text))),
-        None => Some(NumberFormat::Blank),
-    };
-    board.update_score(player, OBJECTIVE, value, number_format);
-}
-
-/// Removes a player's row by name.
-///
-/// A name rather than a `&Player`, because the caller is handling a leave event
-/// and only has the name to hand by then.
-pub fn clear_row(board: &Scoreboard, player: &str) {
-    board.remove_score(player, OBJECTIVE);
-}
-
-/// Whether `player` is in a world the sidebar is enabled in.
-pub fn applies(config: &ScoreboardConfig, player: &Player) -> bool {
-    config.applies_in(&player.get_world().get_name())
+    layer
 }
 
 /// The descending score for row `index` of `total`.
@@ -593,13 +332,13 @@ mod tests {
     #[test]
     fn a_configured_blank_line_survives_but_an_empty_result_does_not() {
         let spacer = parse_line("");
-        assert!(line_is_visible(&spacer, "", ""));
+        assert!(is_visible(spacer.spacer, "", ""));
 
         let conditional = parse_line("%some_placeholder_that_is_off%");
-        assert!(!line_is_visible(&conditional, "", ""));
+        assert!(!is_visible(conditional.spacer, "", ""));
 
-        assert!(line_is_visible(&conditional, "&7Offline", ""));
-        assert!(line_is_visible(&conditional, "", "0"));
+        assert!(is_visible(conditional.spacer, "&7Offline", ""));
+        assert!(is_visible(conditional.spacer, "", "0"));
     }
 
     /// The key is two separate colour codes plus a reset, not the digits as text:
@@ -670,19 +409,40 @@ mod tests {
         assert_eq!(render_type("pixels"), RenderType::Integer);
     }
 
-    /// In vanilla the player-list slot wins over the tab list, so a second feature
-    /// claiming it would fight this one every refresh.
     #[test]
-    fn the_player_list_slot_is_never_the_one_used() {
-        assert_ne!(DisplaySlot::Sidebar, DisplaySlot::PlayerList);
-        assert_eq!(DisplaySlot::Sidebar, DisplaySlot::Sidebar);
+    fn a_sidebar_has_a_row_per_line_and_none_for_an_empty_entry() {
+        let line = |index, text: &str, right: &str| Shown {
+            index,
+            text: text.to_string(),
+            right: right.to_string(),
+            score: 9 - index as i32,
+        };
+        let lines = vec![
+            line(0, "Online", "5"),
+            line(2, "same", ""),
+            line(3, "same", ""),
+        ];
+        let build = |entry| layer("T".to_string(), false, lines.clone(), entry);
+
+        let board = build(Some(("Steve", " ".to_string())));
+        assert_eq!(board.scores.len(), 3);
+        assert_eq!(board.teams.len(), 3);
+        let score = |index| board.scores[&(OBJECTIVE.to_string(), line_key(index))].clone();
+        assert_eq!(score(0), (9, Right::Fixed("5".to_string())));
+        assert_eq!(score(2), (7, Right::Blank));
+
+        let board = build(Some(("Steve", "20ms".to_string())));
+        let own = &board.scores[&(OBJECTIVE.to_string(), "Steve".to_string())];
+        assert!(board.scores.values().all(|row| row == own || row.0 > own.0));
+        // The viewer is in no team of the sidebar's, which would decide who they can hurt.
+        assert!(
+            board
+                .teams
+                .values()
+                .all(|team| !team.members.contains("Steve"))
+        );
     }
 
-    /// Deliberately absent: `team_settings` builds two `TextComponent`s, and on a
-    /// host build the wit-bindgen constructors are `unreachable!()` stubs, so this
-    /// cannot run in a unit test at all.
-    ///
-    /// What it *does* guarantee is written down next to the code that relies on it.
     #[test]
     fn the_objective_name_is_short_and_protocol_safe() {
         assert!(OBJECTIVE.len() <= 16);

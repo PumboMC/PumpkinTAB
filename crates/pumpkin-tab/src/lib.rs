@@ -44,7 +44,8 @@
 //!
 //! [`restart_refresh`] and nothing else. It cancels whatever task is live and
 //! arms a new one, and it is called from exactly two places: `on_load` and the
-//! *success* path of [`reload`].
+//! *success* path of [`reload`]. The action bar has a loop of its own there, because
+//! a client fades the text out on a fixed schedule the refresh knows nothing about.
 //!
 //! It used to be split in half. `state::install` cancelled the loop - sensibly,
 //! because a changed `refresh-interval-ticks` has to be rescheduled - and only
@@ -96,34 +97,47 @@
 //! `6f6321a824462476d958f854b29c11bf005e6993`, plugin WIT
 //! `41421d83fdd0ca4de91eac0672f0cb1e9eb460be`.
 
-use std::{collections::BTreeSet, sync::OnceLock};
+use std::sync::OnceLock;
 
 use pumpkin_plugin_api::{
     Context, Plugin, PluginMetadata, Result, Server,
-    events::{EventPriority, EventRef, PlayerJoinEvent, PlayerLeaveEvent},
+    events::{EventPriority, EventRef, PlayerJoinEvent, PlayerLeaveEvent, ServerLoadEvent},
     permission::PermissionDefault,
-    player::Player,
 };
 use tracing::{debug, error, info, warn};
+
+use state::Loop;
 
 #[cfg(target_arch = "wasm32")]
 use pumpkin_plugin_api::register_plugin;
 
-/// The shared bossbar.
 mod bedrock;
+/// Each Java client's private scoreboard, and sending only what changed.
+pub mod board;
+/// The boss bars.
 pub mod bossbar;
+/// Chat formats, and the join and quit messages.
+pub mod chat;
 /// Command registration and the handlers behind it.
 pub mod commands;
+/// Which design a player gets.
+pub mod condition;
 /// The configuration and its models.
 pub mod config;
 /// Which group a player is shown as.
 pub mod groups;
 /// Asking PumpkinPIE for whatever the built-ins could not answer.
 pub mod pie;
+/// What each player switched off.
+pub mod players;
 /// Placeholder resolution.
 pub mod render;
 /// The sidebar.
 pub mod scoreboard;
+/// The optional sections of the configuration.
+pub mod sections;
+/// Tab-list order by rules.
+pub mod sorting;
 /// The plugin's state.
 pub mod state;
 mod storage;
@@ -131,12 +145,33 @@ mod storage;
 pub mod tab;
 /// Tags, the component builder, legacy codes and `%placeholder%` scanning.
 pub mod text;
+/// The clock and how it is written.
+pub mod time;
 
 /// The plugin name, and therefore the only permission namespace it may register.
 pub const PLUGIN: &str = "PumpkinTAB";
 
-/// `/tab`.
+/// The `/tab` command itself, for everybody, because the node on a command covers its
+/// whole tree and a player needs to reach the parts that are theirs.
+pub const COMMAND: &str = "PumpkinTAB:command";
+
+/// Every part of `/tab` that is for staff.
 pub const USE: &str = "PumpkinTAB:use";
+
+/// Hiding or showing one's own scoreboard, boss bar and action bar.
+pub const TOGGLE: &str = "PumpkinTAB:toggle";
+
+/// Picking a scoreboard design by name.
+pub const SHOW: &str = "PumpkinTAB:scoreboard.show";
+
+/// `&c` and `<red>` in one's own chat messages.
+pub const CHAT_COLOR: &str = "PumpkinTAB:chat.color";
+
+/// Bold, italic and the other styles in one's own chat messages.
+pub const CHAT_FORMAT: &str = "PumpkinTAB:chat.format";
+
+/// Hex colours, gradients and rainbows in one's own chat messages.
+pub const CHAT_HEX: &str = "PumpkinTAB:chat.hex";
 
 /// Every node this plugin registers.
 ///
@@ -144,7 +179,15 @@ pub const USE: &str = "PumpkinTAB:use";
 /// it cannot be derived from [`PLUGIN`]. The test below is what ties the two
 /// together, and it is why renaming the plugin cannot leave a node stranded in
 /// the old namespace.
-pub const COMMAND_NODES: [&str; 1] = [USE];
+pub const COMMAND_NODES: [&str; 7] = [
+    COMMAND,
+    USE,
+    TOGGLE,
+    SHOW,
+    CHAT_COLOR,
+    CHAT_FORMAT,
+    CHAT_HEX,
+];
 
 /// The provider's plugin name, and so its IPC address.
 ///
@@ -175,12 +218,27 @@ pub async fn reload() -> Option<(bool, Vec<String>)> {
     // A broken config is not swapped in. Reverting to defaults would silently
     // flatten every group and every animation, which is worse than not reloading.
     let Some(problem) = loaded.error else {
-        let refresh = loaded.config.refresh_ticks();
+        let (refresh, action_bar) = loop_ticks(&loaded.config);
         state::install(loaded.config).await;
-        restart_refresh(refresh);
+        restart_refresh(refresh, action_bar);
+        chat::listen();
         return Some((true, Vec::new()));
     };
     Some((false, vec![format!("{}: {problem}", config::CONFIG_FILE)]))
+}
+
+/// How often each loop runs, and [`None`] for an action bar that is off.
+fn loop_ticks(config: &config::Config) -> (u64, Option<u64>) {
+    let action_bar = &config.action_bar;
+    (
+        config.refresh_ticks(),
+        action_bar.enabled.then(|| action_bar.ticks()),
+    )
+}
+
+/// The folder `players.yml` lives in, once the plugin has loaded.
+pub fn data_folder() -> Option<&'static str> {
+    DATA_FOLDER.get().map(String::as_str)
 }
 
 /// Cancels the live refresh and arms a new one every `ticks` ticks.
@@ -195,162 +253,22 @@ pub async fn reload() -> Option<(bool, Vec<String>)> {
 /// the window in which *no* loop is armed is the length of two host calls rather
 /// than a full interval, and nothing else in the plugin has to reason about the
 /// order.
-///
-/// One caveat worth knowing, because it is a host property and not a choice here:
-/// `schedule_repeating_task` registers a fresh closure in the API's handler table
-/// on every call (`pumpkin-plugin-api/src/scheduler.rs:132`) and `cancel_task`
-/// removes only the task, never the handler (`pumpkin-plugin-api/src/scheduler.rs:140`).
-/// So a reload strands one dead closure.
-/// That is a few bytes per `/tab reload` - an admin action - rather than per tick,
-/// so it is not a reason to leave the tab list frozen instead.
-pub fn restart_refresh(ticks: u64) {
-    if let Some(stale) = state::take_refresh() {
-        pumpkin_plugin_api::scheduler::cancel_task(stale);
+pub fn restart_refresh(ticks: u64, action_bar: Option<u64>) {
+    use pumpkin_plugin_api::scheduler::{cancel_task, schedule_repeating_task};
+
+    for stale in [Loop::Refresh.take(), Loop::ActionBar.take()]
+        .into_iter()
+        .flatten()
+    {
+        cancel_task(stale);
     }
     // Displacing nothing is the point: the `take` above is what makes it so. If
     // this ever returns a task, something armed a loop without going through here.
-    state::arm_refresh(pumpkin_plugin_api::scheduler::schedule_repeating_task(
-        ticks, ticks, tick,
-    ));
+    Loop::Refresh.arm(schedule_repeating_task(ticks, ticks, tick));
+    if let Some(ticks) = action_bar {
+        Loop::ActionBar.arm(schedule_repeating_task(ticks, ticks, action_bar_tick));
+    }
     debug!("the refresh is armed again, every {ticks} tick(s)");
-}
-
-/// Creates the bar and the sidebar objective, once, if they are enabled.
-///
-/// Neither host handle can be rebuilt per refresh: `world.get-scoreboard` pushes a
-/// new resource-table entry on every call and nothing reuses one, and a bar is a
-/// thing a player can see. Both are created here, once, and then used in place.
-pub async fn ensure_assets(snapshot: &state::Snapshot, server: &Server) {
-    ensure_bar(snapshot, server).await;
-    ensure_scoreboard(snapshot, server);
-}
-
-/// The bar, created once and then kept.
-async fn ensure_bar(snapshot: &state::Snapshot, server: &Server) {
-    if !snapshot.config.bossbar.enabled || state::has_bar() {
-        return;
-    }
-    // A view with no player: the bar has one title for everybody.
-    let view = render::View {
-        config: &snapshot.config,
-        clock: snapshot.clock,
-        server: Some(server),
-        player: None,
-        group: None,
-        permissions: Default::default(),
-    };
-    match bossbar::create(&snapshot.config.bossbar, &view).await {
-        Some(bar) => {
-            state::set_bar(bar);
-            info!("the bossbar is created; it appears as players join");
-        }
-        // Only reachable when the feature is on but the bar could not be built,
-        // which the config's own `problems` list should already have explained.
-        None => warn!("the bossbar is enabled but no bar could be created"),
-    }
-}
-
-/// The sidebar, one board per player, obtained once each and kept.
-///
-/// A player gets their own scoreboard rather than the world's, because
-/// `java-player.get-scoreboard` returns a handle whose provider is that one
-/// player. That is what lets a line resolve `%perm_prefix%` or `%player%`
-/// against the reader instead of against nobody.
-///
-/// Objective existence is per player, even though every board uses the same name.
-fn ensure_scoreboard(snapshot: &state::Snapshot, server: &Server) {
-    if !snapshot.config.scoreboard.enabled {
-        // Turning the sidebar off has to take it off the board. Nothing else ever
-        // removes the objective, the teams or the rows, so without this a reload to
-        // `enabled: false` would leave the last sidebar frozen on every client.
-        if let Some(handles) = state::take_scoreboards() {
-            for (player, board) in handles {
-                remove_sidebar(&board);
-                info!("the sidebar is disabled; the objective was removed for {player}");
-            }
-            state::set_line_count(0);
-        }
-        return;
-    }
-    if !state::needs_scoreboard() {
-        return;
-    }
-    let view = render::View {
-        config: &snapshot.config,
-        clock: snapshot.clock,
-        server: Some(server),
-        player: None,
-        group: None,
-        permissions: Default::default(),
-    };
-    // Read before it is overwritten: the previous line count is what lets a reload
-    // that shortened `lines:` remove the rows the old config left behind.
-    let previous_lines = state::line_count();
-    let mut teams = BTreeSet::new();
-    let line_count = snapshot.config.scoreboard.lines.len();
-
-    for player in server.get_all_players() {
-        let name = player.get_name();
-        let world = player.get_world().get_name();
-        // `as_java` rather than assuming: the sidebar is written through the Java
-        // scoreboard API, which Bedrock has a separate and smaller version of.
-
-        if !snapshot.config.scoreboard.applies_in(&world) {
-            state::with_scoreboard(&name, remove_sidebar);
-            state::forget_player(&name);
-            debug!("{name} is in world '{world}', which is under scoreboard.disabled-worlds");
-            continue;
-        }
-        let Some(java) = player.as_java() else {
-            debug!("{name} uses the separate Bedrock sidebar renderer");
-            continue;
-        };
-        let made = if snapshot.owns_player(&name) {
-            state::with_scoreboard(&name, |handle| {
-                scoreboard::create(
-                    handle,
-                    &snapshot.config.scoreboard,
-                    &view,
-                    previous_lines,
-                    true,
-                )
-            })
-        } else {
-            let handle = java.get_scoreboard();
-            let made = scoreboard::create(&handle, &snapshot.config.scoreboard, &view, 0, false);
-            state::insert_scoreboard(name.clone(), handle);
-            Some(made)
-        };
-        let Some(made) = made else { continue };
-        if teams.is_empty() {
-            teams = made.teams;
-        }
-    }
-
-    if teams.is_empty() {
-        // Either nobody is here, or everybody is on a client or in a world the
-        // sidebar is off for. Both are ordinary; the next refresh builds it when
-        // that stops being true.
-        // The count still has to be recorded, or the next build would compare the
-        // new `lines:` against the count from two config versions ago and leave
-        // rows behind.
-        state::set_line_count(line_count);
-        return;
-    }
-    state::set_teams(teams);
-    state::set_line_count(line_count);
-}
-
-fn remove_sidebar(board: &pumpkin_plugin_api::scoreboard::Scoreboard) {
-    for index in 0..state::line_count() {
-        board.remove_score(&scoreboard::line_key(index), scoreboard::OBJECTIVE);
-        board.remove_team(&scoreboard::line_team(index));
-    }
-    for team in state::teams() {
-        board.remove_team(&team);
-    }
-    board.clear_display_slot(pumpkin_plugin_api::scoreboard::DisplaySlot::Sidebar);
-    board.remove_objective(scoreboard::OBJECTIVE);
 }
 
 /// Runs the refresh once. The body of the loop armed by [`restart_refresh`].
@@ -360,35 +278,26 @@ fn remove_sidebar(board: &pumpkin_plugin_api::scoreboard::Scoreboard) {
 /// failed after arming: the host does not unwind a failed load, so the task can
 /// outlive the error. Doing nothing is the right answer there, and it does not
 /// stop the loop from being cancelled by `on_unload`.
-///
-/// Everything that walks the player list happens in [`tab::refresh_all`], not
-/// here, even though this is where the loop lives. It needs the list of players
-/// who are online, and `get_all_players` pushes a **fresh** resource-table entry
-/// for every player on every call (`wasm_host/wit/v0_1/server.rs:108-122`, into
-/// `state.rs:177`, whose `add` is `resource_table.push` and nothing reuses one).
-/// Asking twice a refresh would double that once a second per player to
-/// re-derive a list `refresh_all` is already walking.
 async fn tick(server: Server) {
     let Some(_update) = state::UPDATE.try_lock() else {
         return;
     };
-    let Some(snapshot) = state::snapshot() else {
-        return;
-    };
-    ensure_assets(&snapshot, &server).await;
     if let Some(snapshot) = state::snapshot() {
         tab::refresh_all(&server, &snapshot).await;
     }
 }
 
-/// One player's refresh, immediately rather than on the next tick.
-async fn apply(server: &Server, player: &Player) {
-    let Some(snapshot) = state::snapshot() else {
+/// Sends the action bars once.
+///
+/// Guarded by a lock of its own rather than [`state::UPDATE`]: it shares nothing with a
+/// refresh, and two loops due on the same tick would otherwise starve one another.
+async fn action_bar_tick(server: Server) {
+    static RUNNING: async_lock::Mutex<()> = async_lock::Mutex::new(());
+    let Some(_running) = RUNNING.try_lock() else {
         return;
     };
-    ensure_assets(&snapshot, server).await;
     if let Some(snapshot) = state::snapshot() {
-        tab::apply_player(server, &snapshot, player).await;
+        tab::action_bars(&server, &snapshot).await;
     }
 }
 
@@ -452,8 +361,9 @@ impl Plugin for PumpkinTAB {
 
         let group_count = loaded.config.groups_by_order().len();
         let animation_count = loaded.config.animations.len();
-        let refresh = loaded.config.refresh_ticks();
+        let (refresh, action_bar) = loop_ticks(&loaded.config);
         state::install(loaded.config).await;
+        players::load(&folder);
 
         // Just the command node. Groups are *not* registered here: the node that
         // names a group belongs to the permission plugin that owns it
@@ -461,21 +371,22 @@ impl Plugin for PumpkinTAB {
         // this plugin's own name would be a second, conflicting answer.
         let node_count = register_nodes(&context);
 
-        // `USE` already contains a colon, so the host does not prefix it again.
-        // It would otherwise become `PumpkinTAB:PumpkinTAB:use` and never resolve.
+        // `COMMAND` already contains a colon, so the host does not prefix it again.
+        // It would otherwise become `PumpkinTAB:PumpkinTAB:command` and never resolve.
         context
-            .register_command(commands::command(), USE.to_owned())
+            .register_command(commands::command(), COMMAND.to_owned())
             .await;
 
         // Join is blocking so the tab list is right before the player sees it;
         // leave is not, because nothing needs to be in place afterwards.
         context.register_event_handler::<PlayerJoinEvent, _>(OnJoin, EventPriority::Normal, true);
         context.register_event_handler::<PlayerLeaveEvent, _>(OnLeave, EventPriority::Low, false);
+        context.register_event_handler::<PlayerLeaveEvent, _>(OnQuit, EventPriority::Normal, true);
 
         // The refresh loop. Twenty ticks is one second and is the floor the config
         // can ask for; every setter here broadcasts to the world, so a faster
         // loop spends bandwidth the client cannot use.
-        restart_refresh(refresh);
+        restart_refresh(refresh, action_bar);
 
         info!(
             "{PLUGIN} {} ready: {group_count} group(s), {animation_count} animation(s), \
@@ -484,6 +395,17 @@ impl Plugin for PumpkinTAB {
              written.",
             env!("CARGO_PKG_VERSION")
         );
+
+        // Ticks can start while other plugins are still loading, so at startup this waits for
+        // the server to be done. The task covers a load while the server is already running.
+        // See `chat` for why it has to be last.
+        context.register_event_handler::<ServerLoadEvent, _>(
+            OnServerLoad,
+            EventPriority::Normal,
+            false,
+        );
+        chat::keep(context);
+        pumpkin_plugin_api::scheduler::schedule_delayed_task(1, |_| async { chat::listen() });
         Ok(())
     }
 
@@ -494,11 +416,7 @@ impl Plugin for PumpkinTAB {
         let _update = state::UPDATE.lock().await;
         for player in context.get_server().get_all_players() {
             bedrock::clear(&player);
-        }
-        if let Some(boards) = state::take_scoreboards() {
-            for (_, board) in boards {
-                remove_sidebar(&board);
-            }
+            state::with_board(&player.get_name(), |board| board.release(&player));
         }
         state::unload().await;
         info!("{PLUGIN} unloaded");
@@ -506,20 +424,47 @@ impl Plugin for PumpkinTAB {
     }
 }
 
-/// Registers the command node and one node per group.
+/// Registers the command nodes.
 ///
-/// Returns how many distinct nodes ended up registered, so the startup line can
-/// say so rather than leaving the admin to infer it from silence.
+/// Returns how many ended up registered, so the startup line can say so rather than
+/// leaving the admin to infer it from silence.
 fn register_nodes(context: &Context) -> usize {
-    let mut registered: std::collections::BTreeSet<String> = Default::default();
-
-    for node in COMMAND_NODES {
-        if register(context, node, "Allows using /tab.", operator_default()) {
-            registered.insert(node.to_string());
-        }
-    }
-
-    registered.len()
+    [
+        (
+            COMMAND,
+            "Allows reaching /tab at all.",
+            PermissionDefault::Allow,
+        ),
+        (USE, "Allows the staff parts of /tab.", operator_default()),
+        (
+            TOGGLE,
+            "Allows hiding and showing one's own scoreboard, boss bar and action bar.",
+            PermissionDefault::Allow,
+        ),
+        (
+            SHOW,
+            "Allows picking a scoreboard design with /tab scoreboard show.",
+            operator_default(),
+        ),
+        (
+            CHAT_COLOR,
+            "Allows the sixteen colours in one's own chat messages.",
+            operator_default(),
+        ),
+        (
+            CHAT_FORMAT,
+            "Allows bold, italic and other styles in one's own chat messages.",
+            operator_default(),
+        ),
+        (
+            CHAT_HEX,
+            "Allows hex colours and gradients in one's own chat messages.",
+            operator_default(),
+        ),
+    ]
+    .into_iter()
+    .filter(|(node, description, default)| register(context, node, description, *default))
+    .count()
 }
 
 /// Registers one node, logging a real failure and ignoring a repeat.
@@ -570,23 +515,61 @@ fn operator_default() -> PermissionDefault {
 struct OnJoin;
 
 impl pumpkin_plugin_api::EventHandler<PlayerJoinEvent> for OnJoin {
-    async fn handle(&self, server: Server, event: EventRef<'_, PlayerJoinEvent>) {
-        let Ok(event) = event.get() else { return };
+    async fn handle(&self, server: Server, joining: EventRef<'_, PlayerJoinEvent>) {
+        let Ok(event) = joining.get() else { return };
         let _update = state::UPDATE.lock().await;
+        state::forget_player(&event.player.get_name());
         tab::drop_stale_bar_member(&server, &event.player).await;
-        apply(&server, &event.player).await;
+        if let Some(snapshot) = state::snapshot() {
+            tab::apply_player(&server, &snapshot, &event.player).await;
+            let format = &snapshot.config.join_quit.join;
+            if let Some(message) = chat::announce(&server, &snapshot, &event.player, format).await {
+                let _ = joining.update(|event| event.join_message = message);
+            }
+        }
+        // Everybody else has to see the newcomer's name tag and place in the list, and
+        // the newcomer everybody's. Soon rather than now: they are not in the player
+        // list yet.
+        pumpkin_plugin_api::scheduler::schedule_delayed_task(2, tick);
     }
 }
 
-/// Clears a departing player's sidebar row.
+/// Moves the chat handler behind those of every plugin that loaded.
+struct OnServerLoad;
+
+impl pumpkin_plugin_api::EventHandler<ServerLoadEvent> for OnServerLoad {
+    async fn handle(&self, _server: Server, _event: EventRef<'_, ServerLoadEvent>) {
+        chat::listen();
+    }
+}
+
+/// Forgets a departing player.
 struct OnLeave;
 
 impl pumpkin_plugin_api::EventHandler<PlayerLeaveEvent> for OnLeave {
     async fn handle(&self, _server: Server, event: EventRef<'_, PlayerLeaveEvent>) {
         let Ok(event) = event.get() else { return };
         let _update = state::UPDATE.lock().await;
-        if let Some(snapshot) = state::snapshot() {
-            tab::clear_player(&snapshot, &event.player);
+        bedrock::clear(&event.player);
+        state::forget_player(&event.player.get_name());
+    }
+}
+
+/// Writes the quit message, which only a blocking handler can.
+struct OnQuit;
+
+impl pumpkin_plugin_api::EventHandler<PlayerLeaveEvent> for OnQuit {
+    async fn handle(&self, server: Server, leaving: EventRef<'_, PlayerLeaveEvent>) {
+        let Some(snapshot) = state::snapshot() else {
+            return;
+        };
+        let format = &snapshot.config.join_quit.quit;
+        if format.is_empty() {
+            return;
+        }
+        let Ok(event) = leaving.get() else { return };
+        if let Some(message) = chat::announce(&server, &snapshot, &event.player, format).await {
+            let _ = leaving.update(|event| event.leave_message = message);
         }
     }
 }

@@ -34,7 +34,7 @@
 //! `dependencies` list in the plugin metadata is empty for the same reason.
 
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     sync::{
         Mutex,
         atomic::{AtomicU64, Ordering},
@@ -125,6 +125,13 @@ impl Batcher {
     /// [`report_unresolved`], rate limited, and once for the whole batch rather
     /// than once per line.
     pub async fn resolve(&self) -> Vec<String> {
+        let resolved = self.resolve_quietly().await;
+        report_unresolved(&resolved);
+        resolved
+    }
+
+    /// As [`Self::resolve`], for placeholders that are allowed to have no answer.
+    pub async fn resolve_quietly(&self) -> Vec<String> {
         if self.lines.is_empty() {
             return Vec::new();
         }
@@ -135,7 +142,7 @@ impl Batcher {
             .map(|line| (line.viewer.as_str(), line.text.as_str()))
             .collect();
 
-        let resolved: Vec<String> = match PieClient::new().set_placeholders_batch(&batch).await {
+        match PieClient::new().set_placeholders_batch(&batch).await {
             Ok(results) => {
                 self.accept_results(results.into_iter().map(|result| result.text).collect())
             }
@@ -143,10 +150,7 @@ impl Batcher {
                 report(&error);
                 self.lines.iter().map(|line| line.text.clone()).collect()
             }
-        };
-
-        report_unresolved(&resolved);
-        resolved
+        }
     }
 
     fn accept_results(&self, results: Vec<String>) -> Vec<String> {
@@ -171,6 +175,32 @@ impl Batcher {
             .map(|text| crate::render::count_placeholders(text))
             .unwrap_or(0)
     }
+}
+
+/// Between the answers in [`ask`]'s line. A control character, so no answer holds one.
+const BETWEEN: char = '\u{1f}';
+
+/// One line that asks for every name in `names`, to be read back by [`answers`].
+pub fn ask(names: &[&String]) -> String {
+    names
+        .iter()
+        .map(|name| format!("%{name}%"))
+        .collect::<Vec<_>>()
+        .join(&BETWEEN.to_string())
+}
+
+/// The names that got an answer, and the answers.
+pub fn answers(names: &[&String], line: &str) -> BTreeMap<String, String> {
+    let values: Vec<&str> = line.split(BETWEEN).collect();
+    if values.len() != names.len() {
+        return BTreeMap::new();
+    }
+    names
+        .iter()
+        .zip(values)
+        .filter(|(name, value)| *value != format!("%{name}%"))
+        .map(|(name, value)| ((*name).clone(), value.to_string()))
+        .collect()
 }
 
 /// Names the placeholders nothing could answer, at most once per [`REPORT_EVERY`]
@@ -290,6 +320,22 @@ mod tests {
             std::pin::pin!(batcher.resolve()).poll(&mut cx),
             std::task::Poll::Ready(Vec::<String>::new())
         );
+    }
+
+    #[test]
+    fn asking_for_values_reads_back_only_the_answered_ones() {
+        let names = ["a".to_string(), "b".to_string(), "c".to_string()];
+        let names: Vec<&String> = names.iter().collect();
+        let line = ask(&names);
+        assert!(answers(&names, &line).is_empty(), "nobody answered");
+        let line = line.replace("%a%", "1").replace("%c%", "");
+        assert_eq!(
+            answers(&names, &line),
+            [("a", "1"), ("c", "")]
+                .map(|(name, value)| (name.to_string(), value.to_string()))
+                .into()
+        );
+        assert!(answers(&names, "cut short").is_empty());
     }
 
     #[test]
