@@ -135,7 +135,7 @@ async fn refresh(server: &Server, snapshot: &Snapshot, players: &[&Player], ever
         .iter()
         .map(|viewer| queue(&mut batcher, viewer))
         .collect();
-    let resolved = batcher.resolve().await;
+    let resolved = batcher.resolve(&config.tab_list.autohide).await;
 
     let sorted = everybody && !snapshot.plan.sorting.is_empty();
     let orders = sorted.then(|| {
@@ -675,7 +675,7 @@ pub async fn action_bars(server: &Server, snapshot: &Snapshot) {
             true
         })
         .collect();
-    let resolved = batcher.resolve().await;
+    let resolved = batcher.resolve(&snapshot.config.tab_list.autohide).await;
     for (viewer, text) in shown.into_iter().zip(resolved) {
         let text = render::hide_unresolved(&text, &snapshot.config.tab_list.autohide);
         if !text.trim().is_empty() {

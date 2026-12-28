@@ -60,13 +60,19 @@ jobs:
           "value=$version" >> $env:GITHUB_OUTPUT
 
       # The heading has to name this version, so old notes cannot go out again.
+      # Stop at the next top-level heading so older versions stay out of the body.
       - name: Read the release notes
         id: notes
         shell: pwsh
         run: |
           $lines = @(Get-Content RELEASE_NOTES.md)
           if ($lines[0] -ne "# ${{ steps.version.outputs.value }}") { throw "RELEASE_NOTES.md must start with the version being released" }
-          $body = (($lines | Select-Object -Skip 1) -join "`n").Trim()
+          $section = @()
+          foreach ($line in ($lines | Select-Object -Skip 1)) {
+            if ($line -match '^# ') { break }
+            $section += $line
+          }
+          $body = ($section -join "`n").Trim()
           if (-not $body) { throw "RELEASE_NOTES.md has no notes" }
           "body<<END_OF_NOTES`n$body`nEND_OF_NOTES" >> $env:GITHUB_OUTPUT
 

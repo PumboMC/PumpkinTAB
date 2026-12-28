@@ -124,9 +124,9 @@ impl Batcher {
     /// Whatever is still holding a placeholder afterwards is named by
     /// [`report_unresolved`], rate limited, and once for the whole batch rather
     /// than once per line.
-    pub async fn resolve(&self) -> Vec<String> {
+    pub async fn resolve(&self, autohide: &[String]) -> Vec<String> {
         let resolved = self.resolve_quietly().await;
-        report_unresolved(&resolved);
+        report_unresolved(&resolved, autohide);
         resolved
     }
 
@@ -211,13 +211,26 @@ pub fn answers(names: &[&String], line: &str) -> BTreeMap<String, String> {
 /// on screen still reads `%some_placeholder%` and looks like a styling choice -
 /// so it has to be said out loud, and said *bounded*, because a stale config would
 /// otherwise write the same line once per line per refresh forever.
-fn report_unresolved(resolved: &[String]) {
-    // A set, so a placeholder used in forty lines is one entry and one log line,
-    // and sorted, so the report reads the same way twice.
-    let names: BTreeSet<String> = resolved
+/// Collects unresolved placeholder names from `resolved`, excluding any listed
+/// in `autohide` (which are intentionally dropped from the rendered output when
+/// unanswered rather than being typos).
+fn unresolved_names(resolved: &[String], autohide: &[String]) -> BTreeSet<String> {
+    let hidden: BTreeSet<&str> = autohide
+        .iter()
+        .map(|name| name.trim_matches('%'))
+        .filter(|name| !name.is_empty())
+        .collect();
+    resolved
         .iter()
         .flat_map(|line| crate::render::placeholder_names(line))
-        .collect();
+        .filter(|name| !hidden.contains(name.as_str()))
+        .collect()
+}
+
+fn report_unresolved(resolved: &[String], autohide: &[String]) {
+    // A set, so a placeholder used in forty lines is one entry and one log line,
+    // and sorted, so the report reads the same way twice.
+    let names = unresolved_names(resolved, autohide);
     if names.is_empty() {
         return;
     }
@@ -318,7 +331,7 @@ mod tests {
         // for an IPC round trip every refresh.
         let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
         assert_eq!(
-            std::pin::pin!(batcher.resolve()).poll(&mut cx),
+            std::pin::pin!(batcher.resolve(&[])).poll(&mut cx),
             std::task::Poll::Ready(Vec::<String>::new())
         );
     }
@@ -469,10 +482,22 @@ mod tests {
             "%ping%ms".to_string(),
             "clean".to_string(),
         ];
-        let found: BTreeSet<String> = resolved
-            .iter()
-            .flat_map(|line| crate::render::placeholder_names(line))
-            .collect();
-        assert_eq!(found, names(&["perm_prefix", "ping"]));
+        assert_eq!(
+            unresolved_names(&resolved, &[]),
+            names(&["perm_prefix", "ping"])
+        );
+    }
+
+    #[test]
+    fn autohidden_placeholders_are_not_reported_as_unresolved() {
+        let resolved = [
+            "&a%perm_prefix%Steve".to_string(),
+            "%pumboperms_prefix%%typo_here%".to_string(),
+        ];
+        let autohide = vec!["perm_prefix".to_string(), "%pumboperms_prefix%".to_string()];
+        assert_eq!(
+            unresolved_names(&resolved, &autohide),
+            names(&["typo_here"])
+        );
     }
 }

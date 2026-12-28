@@ -522,7 +522,10 @@ impl CommandHandler for Check {
                 .map_or_else(|| off(viewer.choice.actionbar), str::to_string)
         ));
         let format = format.map_or(&config.tab_list.format, |(_, design)| &design.format);
-        let rendered = render::render_locally(view, format);
+        let rendered = render::hide_unresolved(
+            &render::render_locally(view, format),
+            &config.tab_list.autohide,
+        );
         message.push_str(&format!(
             "\ntab name renders as: {}",
             tab::component(&rendered).to_pretty_console()
