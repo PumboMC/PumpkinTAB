@@ -1113,7 +1113,7 @@ fn read_code(input: &str, at: usize) -> Option<(Code, usize)> {
         let digits: String = rest.get(1..7).unwrap_or_default().chars().take(6).collect();
         if is_hex_colour(&digits) {
             let colour = hex_colour(&format!("#{digits}")).unwrap_or(Colour::Rgb(0, 0, 0));
-            return Some((Code::Colour(colour, true), 1 + digits.len()));
+            return Some((Code::Colour(colour, true), 2 + digits.len()));
         }
         return Some((Code::Literal, 1));
     }
@@ -2010,6 +2010,7 @@ mod tests {
             tree("&#ff8800x")[0].style.colour,
             Some(Colour::Rgb(255, 136, 0))
         );
+        assert_eq!(tree("&#ff8800x")[0].text, "x");
         assert_eq!(
             tree("&x&f&f&8&8&0&0x")[0].style.colour,
             Some(Colour::Rgb(255, 136, 0))
