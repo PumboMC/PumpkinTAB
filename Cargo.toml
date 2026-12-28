@@ -5,7 +5,7 @@ members = ["crates/*"]
 [workspace.package]
 # The plugin reports this through `CARGO_PKG_VERSION`, so it has to track the
 # release tag. Keep the two in step when cutting a release.
-version = "2.1.0"
+version = "2.1.1"
 edition = "2024"
 rust-version = "1.100"
 license = "GPL-3.0-only"
@@ -15,6 +15,7 @@ authors = ["Rennex"]
 serde = { version = "1", features = ["derive"] }
 # A maintained fork of the archived `serde_yaml`, same API, and it compiles for
 # `wasm32-wasip2` where a dependency on libc would not.
+serde_json = "1"
 serde_norway = "0.9"
 tracing = "0.1"
 

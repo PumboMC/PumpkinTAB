@@ -656,9 +656,9 @@ mod tests {
 
     #[test]
     fn a_chat_plan_asks_only_for_what_chat_uses() {
-        let config = config("  format: '%perm_prefix%%player%%scope%%message%'\n");
+        let config = config("  format: '%perm_prefix%%eco_balance%%player%%scope%%message%'\n");
         let plan = condition::Plan::chat(&config);
-        assert_eq!(plan.foreign.iter().collect::<Vec<_>>(), ["perm_prefix"]);
+        assert_eq!(plan.foreign.iter().collect::<Vec<_>>(), ["eco_balance"]);
         assert!(condition::Plan::new(&config).foreign.is_empty());
     }
 

@@ -8,9 +8,10 @@
 //! 2. **`%condition:<name>%`** - a configured condition, whose `true:` or `false:`
 //!    text is itself resolved as a template. See [`Condition`], and read
 //!    [below](#conditional-placeholders) for what is and is not wired up.
-//! 3. **The built-ins** below, all answered from the plugin API. These are all
-//!    O(1) host reads, which is why they are here rather than left to PIE: the
-//!    tab list then works with no PIE installed at all.
+//! 3. **The built-ins** below, answered from the plugin API or from PumboPerms.
+//!    Most are O(1) host reads; the PumboPerms values were fetched once for the
+//!    player before rendering and sit in the [`View`]. Either way they are here
+//!    rather than left to PIE: the tab list works with no PIE installed at all.
 //! 4. **Everything else** is handed to PIE in one batch per refresh, and whatever
 //!    PIE cannot answer is left in the text as written.
 //!
@@ -72,7 +73,8 @@
 //! - **A condition sees the built-ins and nothing else,** unless
 //!   `conditions-use-pie: true` is set or it picks a design. It is evaluated during
 //!   the local pass, which happens *before* the PIE batch, so by default a condition
-//!   on `%perm_group%` compares the literal text `%perm_group%`.
+//!   on a foreign placeholder compares the literal text; built-ins, including the
+//!   PumboPerms values, resolve normally.
 //! - **No relational conditions.** `%viewer:…%` and `%rel_condition:…%` exist to
 //!   read one placeholder as the viewer and another as the target. There is only
 //!   ever one [`View`] per line on this WIT - and `set-tab-list-name` broadcasts
@@ -85,8 +87,9 @@
 //! ## What is deliberately absent
 //!
 //! There is no `%group_prefix%`. The group list is just names, and the prefix
-//! belongs to PumpkinPerm, which exposes it as `%perm_prefix%`. Defining it in both
-//! places is how a prefix ends up disagreeing with itself.
+//! belongs to PumboPerms, which exposes it as `%pumboperms_prefix%` and
+//! `%perm_prefix%`. Defining it in both places is how a prefix ends up disagreeing
+//! with itself.
 //!
 //! Nor is there anything that reads the **host's** view of offline data -
 //! statistics, skin, inventory, the UUID of somebody who is not here.
@@ -102,10 +105,11 @@
 //! about, tuned for a set of placeholders that does not exist. If an expensive
 //! placeholder turns up, the right home for its interval is its expansion.
 //!
-//! The one TTL that does exist is declared rather than tuned here: PumpkinPerm
-//! registers its `perm` namespace with `Cache::Ttl { ms: 5000 }`, so a `%perm_*%`
-//! value may legitimately be up to five seconds behind. That is the price of not
-//! asking the permission plugin once per player per refresh.
+//! PumboPerms' `info` is the one value fetched through another plugin rather
+//! than read from the host: one inter-plugin message per player per refresh. It
+//! is fetched once and then shared by every PumboPerms placeholder and by the
+//! player's group resolution, so forty uses of `%perm_prefix%` on one player cost
+//! the same one message.
 //!
 //! ## Recursion
 //!
@@ -181,7 +185,7 @@ impl Path<'_> {
 /// Documented in the shipped `config.yml` as well; this list is what actually
 /// answers, and [`BUILT_IN_ALIASES`] are in it because an alias answers just as
 /// much as a first-class name does.
-pub const BUILT_INS: [&str; 30] = [
+pub const BUILT_INS: [&str; 42] = [
     "player",
     "viewer",
     "ping",
@@ -212,18 +216,41 @@ pub const BUILT_INS: [&str; 30] = [
     "date",
     "server_time",
     "server_date",
+    "pumboperms_prefix",
+    "pumboperms_suffix",
+    "pumboperms_rank",
+    "pumboperms_group",
+    "pumboperms_weight",
+    "pumboperms_groups",
+    "perm_prefix",
+    "perm_suffix",
+    "perm_rank",
+    "perm_group",
+    "perm_weight",
+    "perm_groups",
 ];
 
 /// Names written differently from the built-in they resolve to.
 ///
-/// The spellings earlier defaults of this plugin used for the clock.
-pub const BUILT_IN_ALIASES: [(&str, &str); 2] = [("server_time", "time"), ("server_date", "date")];
+/// The spellings earlier defaults of this plugin used for the clock, and the
+/// `perm_*` names older configs used instead of PumboPerms' own `pumboperms_*`.
+pub const BUILT_IN_ALIASES: [(&str, &str); 8] = [
+    ("server_time", "time"),
+    ("server_date", "date"),
+    ("perm_prefix", "pumboperms_prefix"),
+    ("perm_suffix", "pumboperms_suffix"),
+    ("perm_rank", "pumboperms_rank"),
+    ("perm_group", "pumboperms_group"),
+    ("perm_weight", "pumboperms_weight"),
+    ("perm_groups", "pumboperms_groups"),
+];
 
 /// Whether this plugin answers `name` without asking PIE.
 pub fn is_local(name: &str) -> bool {
     name.starts_with(ANIMATION_PREFIX)
         || name.starts_with(CONDITION_PREFIX)
         || BUILT_INS.contains(&name)
+        || crate::perms::is_placeholder(name)
 }
 
 /// The built-in `name` really answers, following [`BUILT_IN_ALIASES`].
@@ -289,6 +316,8 @@ pub struct View<'a> {
     pub permissions: BTreeMap<String, bool>,
     /// What PIE answered for the names in [`crate::condition::Plan::foreign`].
     pub foreign: BTreeMap<String, String>,
+    /// PumboPerms' answer for this viewer, when it is loaded and has one.
+    pub perms: Option<crate::perms::Info>,
 }
 
 impl<'a> View<'a> {
@@ -302,6 +331,7 @@ impl<'a> View<'a> {
             group: None,
             permissions: BTreeMap::new(),
             foreign: BTreeMap::new(),
+            perms: None,
         }
     }
 }
@@ -389,7 +419,13 @@ impl View<'_> {
     fn built_in(&self, name: &str) -> Option<String> {
         let player = self.player;
         let group = self.group;
-        // Aliases first, so the arms below are one per value rather than one per
+        if let Some(key) = name
+            .strip_prefix("pumboperms_meta:")
+            .or_else(|| name.strip_prefix("perm_meta:"))
+        {
+            return self.pumboperms("meta", Some(key));
+        }
+        // Aliases next, so the arms below are one per value rather than one per
         // spelling of it.
         match canonical_built_in(name) {
             "player" => player.map(|player| player.get_name()),
@@ -423,10 +459,12 @@ impl View<'_> {
             // `false` or `true`, as TAB writes it. Also the honest answer to "why
             // is my ping showing `%ping%`": a Bedrock connection never gets one.
             "bedrock" => player.map(|player| player.as_bedrock().is_some().to_string()),
-            // Only the name, because that is all PumpkinTAB knows about a group.
+            // The group from this plugin's `groups:` ladder, which is also what
+            // `group:` conditions and the default sort order read. PumboPerms' own
+            // primary group is `%perm_group%` (`%pumboperms_group%`).
             //
             // There is deliberately no `%group_prefix%` here. The group list is
-            // just names, and the *prefix* lives in PumpkinPerm, so it comes
+            // just names, and the *prefix* lives in PumboPerms, so it comes
             // through as `%perm_prefix%`. One owner per setting is the whole
             // point: a prefix defined in two places is a prefix that will
             // disagree with itself.
@@ -482,8 +520,24 @@ impl View<'_> {
                 &self.config.time.date_format,
                 self.local_seconds(),
             )),
+            // `meta:<key>` is the one PumboPerms placeholder with an argument, so
+            // it is matched by prefix before the aliases bring the rest here.
+            "pumboperms_prefix" => self.pumboperms("prefix", None),
+            "pumboperms_suffix" => self.pumboperms("suffix", None),
+            "pumboperms_rank" => self.pumboperms("rank", None),
+            "pumboperms_group" => self.pumboperms("group", None),
+            "pumboperms_weight" => self.pumboperms("weight", None),
+            "pumboperms_groups" => self.pumboperms("groups", None),
             _ => None,
         }
+    }
+
+    /// One PumboPerms value, or [`None`] when PumboPerms is not loaded so the
+    /// placeholder stays as written.
+    fn pumboperms(&self, key: &str, arg: Option<&str>) -> Option<String> {
+        self.perms
+            .as_ref()
+            .and_then(|info| crate::perms::placeholder(info, key, arg))
     }
 }
 
@@ -562,10 +616,10 @@ pub fn count_placeholders(text: &str) -> usize {
 /// log line naming it still fires.
 ///
 /// The list exists for a placeholder whose absence is a *supported configuration*
-/// rather than a misspelling - `%perm_prefix%` needs PumpkinPerm and PumpkinPIE,
-/// and a server running neither is not misconfigured. Configurable as
-/// `tab-list.autohide`, which defaults to `perm_prefix` so the behaviour ships
-/// without being written down.
+/// rather than a misspelling - `%perm_prefix%` needs PumboPerms, and a server
+/// running without it is not misconfigured. Configurable as `tab-list.autohide`,
+/// which defaults to `perm_prefix` so the behaviour ships without being written
+/// down.
 ///
 /// Returns the input untouched when the text holds no placeholder at all, which
 /// is the common case and the reason this is cheap enough to run per text per
@@ -1203,7 +1257,7 @@ mod tests {
     /// up in the unresolved report.
     #[test]
     fn every_built_in_has_an_arm_and_every_arm_is_listed() {
-        const ARMED: [&str; 28] = [
+        const ARMED: [&str; 34] = [
             "player",
             "viewer",
             "ping",
@@ -1232,6 +1286,12 @@ mod tests {
             "uptime",
             "time",
             "date",
+            "pumboperms_prefix",
+            "pumboperms_suffix",
+            "pumboperms_rank",
+            "pumboperms_group",
+            "pumboperms_weight",
+            "pumboperms_groups",
         ];
         let mut expected: Vec<&str> = ARMED.into();
         // An alias resolves before the match, so it is never an arm of its own -
@@ -1294,10 +1354,91 @@ mod tests {
         assert_eq!(placeholder_names("50% off %a%"), ["a"]);
     }
 
+    fn with_pumboperms<'a>(config: &'a Config) -> View<'a> {
+        View {
+            perms: Some(crate::perms::Info {
+                name: "Steve".into(),
+                rank: "vip".into(),
+                rank_display: "VIP".into(),
+                prefix: "&6[VIP] ".into(),
+                suffix: " &7<3".into(),
+                groups: vec!["vip".into(), "default".into()],
+                meta: BTreeMap::from([("color".to_string(), "gold".to_string())]),
+                weight: 100,
+            }),
+            ..View::shared(config, Clock::start(), None)
+        }
+    }
+
+    #[test]
+    fn pumboperms_placeholders_resolve_in_both_spellings() {
+        let config = Config::parse("groups: [default]\n").expect("valid");
+        let view = with_pumboperms(&config);
+        for (name, expected) in [
+            ("pumboperms_prefix", "&6[VIP] "),
+            ("perm_prefix", "&6[VIP] "),
+            ("pumboperms_suffix", " &7<3"),
+            ("perm_suffix", " &7<3"),
+            ("pumboperms_rank", "VIP"),
+            ("perm_rank", "VIP"),
+            ("pumboperms_group", "vip"),
+            ("perm_group", "vip"),
+            ("pumboperms_weight", "100"),
+            ("perm_weight", "100"),
+            ("pumboperms_groups", "vip, default"),
+            ("perm_groups", "vip, default"),
+            ("pumboperms_meta:color", "gold"),
+            ("perm_meta:color", "gold"),
+        ] {
+            assert_eq!(view.resolve(name).as_deref(), Some(expected), "{name}");
+            assert!(is_local(name), "{name} must stay local");
+        }
+        // An unknown key is not a PumboPerms placeholder and stays as written.
+        assert_eq!(view.resolve("perm_meta:missing"), None);
+        assert_eq!(view.resolve("pumboperms_nope"), None);
+        assert_eq!(
+            render_locally(
+                &with_pumboperms(&config),
+                "%perm_prefix%%player%|%pumboperms_meta:color%"
+            ),
+            "&6[VIP] %player%|gold"
+        );
+    }
+
+    #[test]
+    fn pumboperms_placeholders_stay_written_without_pumboperms() {
+        let config = Config::parse("groups: [default]\n").expect("valid");
+        let view = View::shared(&config, Clock::start(), None);
+        for name in [
+            "perm_prefix",
+            "pumboperms_prefix",
+            "perm_group",
+            "pumboperms_rank",
+            "perm_meta:color",
+        ] {
+            assert_eq!(view.resolve(name), None, "{name}");
+            assert!(is_local(name), "{name}");
+        }
+        assert_eq!(
+            render_locally(&view, "%perm_prefix%Steve"),
+            "%perm_prefix%Steve"
+        );
+    }
+
+    #[test]
+    fn a_pumboperms_value_works_in_a_condition_without_pie() {
+        let config = Config::parse(
+            "groups: [default]\nconditions:\n  staff:\n    conditions: ['%perm_group%=vip']\n    true: 'yes'\n    false: 'no'\n",
+        )
+        .expect("valid");
+        let view = with_pumboperms(&config);
+        assert_eq!(render_locally(&view, "%condition:staff%"), "yes");
+    }
+
     #[test]
     fn an_unresolved_optional_placeholder_is_hidden_but_a_typo_is_not() {
         let shipped = shipped_autohide();
-        // The shipped case: no PumpkinPerm, no PumpkinPIE.
+        // The shipped case: no PumboPerms.
         assert_eq!(
             hide_unresolved("%perm_prefix%blockrnc  Ping: 42ms", &shipped),
             "blockrnc  Ping: 42ms"

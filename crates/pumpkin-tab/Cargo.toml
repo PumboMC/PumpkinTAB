@@ -19,5 +19,6 @@ async-lock = "3"
 pumpkin-pie = { git = "https://github.com/Rennex07/PumpkinPIE", rev = "ad93afc2976edc163fcc84a75648d3ee7a93ff4e" }
 pumpkin-plugin-api = { git = "https://github.com/Pumpkin-MC/Pumpkin", rev = "6f6321a824462476d958f854b29c11bf005e6993" }
 serde.workspace = true
+serde_json.workspace = true
 serde_norway.workspace = true
 tracing.workspace = true

@@ -2,8 +2,9 @@
 //!
 //! ## The shape of a refresh
 //!
-//! 1. **Look.** Each player's group, permission checks and, only when the config needs
-//!    them early, the values PumpkinPIE has for them.
+//! 1. **Look.** Each player's PumboPerms info (when loaded), their group, permission
+//!    checks and, only when the config needs them early, the values PumpkinPIE has for
+//!    them.
 //! 2. **Resolve locally.** For every player, pick the design of each section that applies
 //!    to them and substitute the built-ins and animations into its text.
 //! 3. **Resolve in one batch.** Every line that may still hold a placeholder goes to
@@ -37,7 +38,7 @@ use pumpkin_plugin_api::{Server, player::Player, text::TextComponent};
 use crate::{
     board::{self, Layer, Right, Tag, Tagged},
     bossbar::{self, Look, Wanted},
-    condition, groups, pie,
+    condition, groups, perms, pie,
     players::{self, Choice},
     render::{self, View},
     scoreboard::{self, Shown},
@@ -54,7 +55,9 @@ pub struct Viewer<'a> {
     pub world: String,
     pub choice: Choice,
     /// The sort value of their group.
-    order: i32,
+    pub order: i32,
+    /// Why they are in that group; [`None`] for the fallback.
+    pub reason: Option<groups::Reason>,
     pub view: View<'a>,
 }
 
@@ -192,19 +195,36 @@ pub async fn look<'a>(
 ) -> Vec<Viewer<'a>> {
     let mut viewers = Vec::with_capacity(players.len());
     for player in players {
-        let group = groups::resolve(&snapshot.config, player);
+        let uuid = pumpkin_plugin_api::uuid::to_string(player.get_id());
+        let world = player.get_world().get_name();
+        let info = perms::info(&uuid, &world).await;
+        let group = match &info {
+            Some(info) => {
+                groups::resolve_pumboperms(
+                    &snapshot.config,
+                    &uuid,
+                    &world,
+                    info,
+                    player.get_permission_level(),
+                )
+                .await
+            }
+            None => groups::resolve(&snapshot.config, player),
+        };
         let mut view = View {
             player: Some(player),
             group: Some(group.name),
+            perms: info,
             ..View::shared(&snapshot.config, snapshot.clock, Some(server))
         };
         view.read_permissions(&snapshot.plan.nodes).await;
         viewers.push(Viewer {
             player,
             name: player.get_name(),
-            world: player.get_world().get_name(),
-            choice: players::get(&pumpkin_plugin_api::uuid::to_string(player.get_id())),
+            world,
+            choice: players::get(&uuid),
             order: groups::sort_value(&snapshot.config, &group),
+            reason: group.reason,
             view,
         });
     }

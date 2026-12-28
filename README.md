@@ -11,8 +11,9 @@ formats, sorting, name tags, scoreboards, boss bars, an action bar and chat form
 
 Two plugins are optional:
 
+- [PumboPerms](https://github.com/PumboMC/PumboPerms) decides who is in which group and supplies
+  prefixes, suffixes, rank, weight, groups and meta.
 - [PumpkinPIE](https://github.com/Rennex07/PumpkinPIE) answers placeholders PumpkinTAB does not know.
-- PumpkinPerm decides who is in which group, and provides `%perm_prefix%` through PumpkinPIE.
 
 ## Text
 
@@ -28,8 +29,11 @@ Built-in placeholders:
 | State | `%health%` `%max_health%` `%food%` `%gamemode%` `%ping%` `%pingcolor%` `%coloredping%` |
 | Place | `%world%` `%dimension%` `%x%` `%y%` `%z%` `%worldonline%` |
 | Server | `%online%` `%max_players%` `%server_name%` `%tps%` `%mspt%` `%uptime%` `%time%` `%date%` |
+| PumboPerms | `%pumboperms_prefix%` `%pumboperms_suffix%` `%pumboperms_rank%` `%pumboperms_group%` `%pumboperms_weight%` `%pumboperms_groups%` `%pumboperms_meta:<key>%` |
+| PumboPerms aliases | `%perm_prefix%` `%perm_suffix%` `%perm_rank%` `%perm_group%` `%perm_weight%` `%perm_groups%` `%perm_meta:<key>%` |
 | Config | `%animation:name%` `%condition:name%` |
 
+PumboPerms placeholders are answered while PumboPerms is loaded; without it they stay as written.
 `%name|text%` shows `text` when `%name%` has no value. A placeholder nobody answers stays on
 screen as written, unless it is listed in `tab-list.autohide`.
 
@@ -50,7 +54,9 @@ sorting-rules:                         # each rule breaks the ties of the ones a
   - 'PLACEHOLDER_A_TO_Z:%player%'
 ```
 
-A player is in the first group whose node, `PumpkinPerm:group.<name>`, they hold. Without
+With PumboPerms, a player is in the first group in `groups:` that PumboPerms lists among their
+inherited groups; `default` is skipped there so `op-level-groups` still applies. Without
+PumboPerms, a player is in the first group whose node, `group.<name>`, they hold. Without
 `sorting-rules` the list is in group order. The other rules are `PERMISSIONS:node,node`,
 `PLACEHOLDER:%name%:value,value`, `PLACEHOLDER_Z_TO_A` and `PLACEHOLDER_LOW_TO_HIGH`.
 
