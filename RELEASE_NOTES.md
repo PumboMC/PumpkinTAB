@@ -1,3 +1,11 @@
+# 2.1.1
+
+- Groups and rank text now come from PumboPerms
+- Added `%pumboperms_prefix%`, `%pumboperms_suffix%`, `%pumboperms_rank%`, `%pumboperms_group%`, `%pumboperms_weight%`, `%pumboperms_groups%` and `%pumboperms_meta:<key>%`
+- `%perm_prefix%` and its siblings keep working as aliases
+- Without PumboPerms, these placeholders stay as written, and groups fall back to permission nodes, `op-level-groups` and `default`
+- `/tab info` and `/tab check` show PumboPerms status, rank and groups
+
 # 2.1.0
 
 - Added chat formats with group designs, hover and click on names, links, mentions and local chat
