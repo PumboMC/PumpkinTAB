@@ -263,7 +263,7 @@ dependencies = [
 
 [[package]]
 name = "pumpkin-tab"
-version = "2.1.0"
+version = "2.1.1"
 dependencies = [
  "async-lock",
  "pumpkin-pie",
