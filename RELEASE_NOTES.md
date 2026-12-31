@@ -1,3 +1,12 @@
+# 2.2.0
+
+- Reduced placeholder resolution work by skipping lines with no placeholders and caching repeated values within a refresh
+- Added short-term caching and unreachable backoff for PumboPerms lookups
+- Skipped action bar lookups for worlds and players where action bars are off or empty
+- Cached Bedrock scoreboard lines per player so unchanged refreshes do not resend updates
+- Reused computed name tags across worlds and avoided unnecessary coordinate and message rebuilds in chat
+- Reduced file lock hold time and extra refreshes when players toggle their own display settings
+
 # 2.1.1
 
 - Groups and rank text now come from PumboPerms
