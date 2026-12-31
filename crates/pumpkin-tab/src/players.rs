@@ -124,20 +124,23 @@ pub fn change<R>(
     uuid: &str,
     change: impl FnOnce(&mut Choice) -> R,
 ) -> Result<R, (R, String)> {
-    let mut choices = recover(CHOICES.lock());
-    let choice = choices.entry(uuid.to_string()).or_default();
-    let before = choice.clone();
-    let result = change(choice);
-    if *choice == before && before != Choice::default() {
-        return Ok(result);
-    }
-    if *choice == Choice::default() {
-        choices.remove(uuid);
-        if before == Choice::default() {
+    let (result, snapshot) = {
+        let mut choices = recover(CHOICES.lock());
+        let choice = choices.entry(uuid.to_string()).or_default();
+        let before = choice.clone();
+        let result = change(choice);
+        if *choice == before && before != Choice::default() {
             return Ok(result);
         }
-    }
-    match save(folder, &choices) {
+        if *choice == Choice::default() {
+            choices.remove(uuid);
+            if before == Choice::default() {
+                return Ok(result);
+            }
+        }
+        (result, choices.clone())
+    };
+    match save(folder, &snapshot) {
         Ok(()) => Ok(result),
         Err(error) => Err((result, error)),
     }

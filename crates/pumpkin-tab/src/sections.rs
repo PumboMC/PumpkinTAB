@@ -567,11 +567,13 @@ impl Replacements {
         let Some(map) = self.0.get(name) else {
             return value;
         };
-        let number = value.trim().parse::<f64>().ok();
         let found = map.get(&value).or_else(|| {
-            map.iter()
-                .find(|(key, _)| {
-                    number.is_some_and(|number| {
+            value
+                .trim()
+                .parse::<f64>()
+                .ok()
+                .and_then(|number| {
+                    map.iter().find(|(key, _)| {
                         key.split_once('-')
                             .and_then(|(low, high)| {
                                 Some((low.trim().parse().ok()?, high.trim().parse().ok()?))
@@ -583,7 +585,8 @@ impl Replacements {
                 .or_else(|| map.get("else"))
         });
         match found {
-            Some(text) => text.replace("%value%", &value),
+            Some(text) if text.contains("%value%") => text.replace("%value%", &value),
+            Some(text) => text.clone(),
             None => value,
         }
     }

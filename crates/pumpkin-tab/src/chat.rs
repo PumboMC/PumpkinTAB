@@ -103,12 +103,16 @@ async fn send(server: &Server, snapshot: &Snapshot, sender: &Player, written: &s
     let allowed = allowed(sender, said.message).await;
     let line = line(server, snapshot, sender, &said).await;
 
-    let from = place(sender);
+    let from = (said.reach != Reach::Everyone).then(|| place(sender));
+    let mut plain_runs: Option<Vec<text::Run>> = None;
     let mut heard = false;
     for player in server.get_all_players() {
         let other = player.get_name();
         let own = other == name;
-        if !own && !said.reach.covers(&from, &place(&player)) {
+        if let Some(from) = &from
+            && !own
+            && !said.reach.covers(from, &place(&player))
+        {
             continue;
         }
         if player
@@ -119,8 +123,17 @@ async fn send(server: &Server, snapshot: &Snapshot, sender: &Player, written: &s
         }
         heard |= !own;
         let named = !own && cfg.mentions.enabled && mention(said.message, 0, &other).is_some();
-        let message = message(cfg, said.message, allowed, named.then_some(other.as_str()));
-        player.send_system_message(finish(&line, &message), false);
+        let component = if named {
+            let message = message(cfg, said.message, allowed, Some(other.as_str()));
+            finish(&line, &message)
+        } else {
+            let runs = plain_runs.get_or_insert_with(|| {
+                let message = message(cfg, said.message, allowed, None);
+                text::tree(&line.replace(MESSAGE, &message))
+            });
+            text::component_from_runs(runs)
+        };
+        player.send_system_message(component, false);
         if named && !cfg.mentions.sound.is_empty() {
             player.play_custom_sound(&cfg.mentions.sound, SoundCategory::Players, 1.0, 1.0);
         }

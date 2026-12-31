@@ -116,6 +116,7 @@ pub fn clock() -> Clock {
 pub async fn install(config: Config) {
     remove_bars().await;
     recover(SENT.lock()).clear();
+    crate::perms::clear_cache();
     *recover(CONFIG.lock()) = Some(Snapshot {
         plan: Arc::new(Plan::new(&config)),
         chat: Arc::new(Plan::chat(&config)),

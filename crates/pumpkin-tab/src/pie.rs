@@ -71,22 +71,13 @@ static BATCHES: AtomicU64 = AtomicU64::new(0);
 /// [`None`] until the first report, so the first name is never swallowed.
 static REPORTS: Mutex<Option<(u64, BTreeSet<String>)>> = Mutex::new(None);
 
-/// One line waiting to be sent.
-#[derive(Debug)]
-struct Line {
-    /// Whose placeholders these are resolved for. Always a player name, because
-    /// the client API has no viewerless batch line: `set_placeholders_batch`
-    /// takes `&[(&str, &str)]` and sets `viewer: Some(..)` unconditionally
-    /// (`pumpkin-pie/src/client.rs:186`).
-    viewer: String,
-    /// The text, with the built-ins already substituted.
-    text: String,
-}
-
 /// Collects a refresh's worth of lines and resolves them in one message.
 #[derive(Debug, Default)]
 pub struct Batcher {
-    lines: Vec<Line>,
+    /// Every line added, kept in slot order.
+    outputs: Vec<String>,
+    /// Indices into `outputs` that still contain `'%'`, paired with their viewer.
+    queued: Vec<(usize, String)>,
 }
 
 impl Batcher {
@@ -97,22 +88,25 @@ impl Batcher {
 
     /// How many lines are queued.
     pub fn len(&self) -> usize {
-        self.lines.len()
+        self.outputs.len()
     }
 
     /// Whether anything is queued.
     pub fn is_empty(&self) -> bool {
-        self.lines.is_empty()
+        self.outputs.is_empty()
     }
 
     /// Queues `text` to be resolved for `viewer`, and returns the index its
     /// answer will land at.
+    ///
+    /// Lines without `'%'` stay directly in `outputs` and are not sent to PIE.
     pub fn add(&mut self, viewer: &str, text: String) -> usize {
-        self.lines.push(Line {
-            viewer: viewer.to_string(),
-            text,
-        });
-        self.lines.len() - 1
+        let slot = self.outputs.len();
+        if text.contains('%') {
+            self.queued.push((slot, viewer.to_string()));
+        }
+        self.outputs.push(text);
+        slot
     }
 
     /// Resolves everything queued, in one message.
@@ -132,14 +126,14 @@ impl Batcher {
 
     /// As [`Self::resolve`], for placeholders that are allowed to have no answer.
     pub async fn resolve_quietly(&self) -> Vec<String> {
-        if self.lines.is_empty() {
-            return Vec::new();
+        if self.queued.is_empty() {
+            return self.outputs.clone();
         }
 
         let batch: Vec<(&str, &str)> = self
-            .lines
+            .queued
             .iter()
-            .map(|line| (line.viewer.as_str(), line.text.as_str()))
+            .map(|(slot, viewer)| (viewer.as_str(), self.outputs[*slot].as_str()))
             .collect();
 
         match PieClient::new().set_placeholders_batch(&batch).await {
@@ -148,24 +142,28 @@ impl Batcher {
             }
             Err(error) => {
                 report(&error);
-                self.lines.iter().map(|line| line.text.clone()).collect()
+                self.outputs.clone()
             }
         }
     }
 
     fn accept_results(&self, results: Vec<String>) -> Vec<String> {
-        if results.len() != self.lines.len() {
+        if results.len() != self.queued.len() {
             static ONCE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
             if !ONCE.swap(true, Ordering::Relaxed) {
                 warn!(
                     "PumpkinPIE returned {} results for {} lines; keeping the original batch",
                     results.len(),
-                    self.lines.len()
+                    self.queued.len()
                 );
             }
-            return self.lines.iter().map(|line| line.text.clone()).collect();
+            return self.outputs.clone();
         }
-        results
+        let mut resolved = self.outputs.clone();
+        for ((slot, _), text) in self.queued.iter().zip(results) {
+            resolved[*slot] = text;
+        }
+        resolved
     }
 
     /// Whether a line was left with a placeholder in it after resolution.
@@ -222,6 +220,7 @@ fn unresolved_names(resolved: &[String], autohide: &[String]) -> BTreeSet<String
         .collect();
     resolved
         .iter()
+        .filter(|line| line.contains('%'))
         .flat_map(|line| crate::render::placeholder_names(line))
         .filter(|name| !hidden.contains(name.as_str()))
         .collect()
@@ -364,12 +363,12 @@ mod tests {
     #[test]
     fn mismatched_batch_never_shifts_results_between_viewers() {
         let mut batcher = Batcher::new();
-        batcher.add("alice", "oversized".into());
+        batcher.add("alice", "%oversized%".into());
         batcher.add("bob", "%value%".into());
         batcher.add("carol", "%value%".into());
         assert_eq!(
             batcher.accept_results(vec!["bob-value".into(), "carol-value".into()]),
-            ["oversized", "%value%", "%value%"]
+            ["%oversized%", "%value%", "%value%"]
         );
         assert_eq!(
             batcher.accept_results(vec!["a".into(), "b".into(), "c".into()]),
@@ -377,7 +376,39 @@ mod tests {
         );
         assert_eq!(
             batcher.accept_results(vec!["a".into(), "b".into(), "c".into(), "d".into()]),
-            ["oversized", "%value%", "%value%"]
+            ["%oversized%", "%value%", "%value%"]
+        );
+    }
+
+    #[test]
+    fn plain_lines_skip_queue_and_keep_their_slots() {
+        let mut batcher = Batcher::new();
+        assert_eq!(batcher.add("alice", "plain zero".into()), 0);
+        assert_eq!(batcher.add("bob", "hi %name%".into()), 1);
+        assert_eq!(batcher.add("carol", "plain two".into()), 2);
+        assert_eq!(batcher.add("dave", "%score% pts".into()), 3);
+        assert_eq!(batcher.len(), 4);
+        assert_eq!(batcher.queued.len(), 2);
+
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        let plain_only = {
+            let mut b = Batcher::new();
+            b.add("alice", "no placeholders".into());
+            b.add("bob", "still plain".into());
+            b
+        };
+        assert_eq!(
+            std::pin::pin!(plain_only.resolve_quietly()).poll(&mut cx),
+            std::task::Poll::Ready(vec!["no placeholders".into(), "still plain".into()])
+        );
+
+        assert_eq!(
+            batcher.accept_results(vec!["hi Bob".into(), "42 pts".into()]),
+            ["plain zero", "hi Bob", "plain two", "42 pts"]
+        );
+        assert_eq!(
+            batcher.accept_results(vec!["wrong length".into()]),
+            ["plain zero", "hi %name%", "plain two", "%score% pts"]
         );
     }
 

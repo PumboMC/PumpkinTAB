@@ -36,12 +36,90 @@
 //! That is the same as no answer here: the placeholders stay written and the
 //! next refresh asks again. `world` is passed along; the proxy ignores it.
 
-use std::collections::BTreeMap;
+use std::{
+    collections::BTreeMap,
+    sync::Mutex,
+    time::{Duration, Instant},
+};
 
 use pumpkin_plugin_api::host::ipc::send_ipc_message;
 use serde::Deserialize;
 
-use crate::config::PERM_PLUGIN;
+use crate::{config::PERM_PLUGIN, state::recover};
+
+/// How long a player's PumboPerms `info` reply is reused before asking again.
+const INFO_CACHE_TTL: Duration = Duration::from_secs(2);
+/// How long to pause PumboPerms `info`/`check` IPC after the plugin is unreachable.
+const UNREACHABLE_BACKOFF: Duration = Duration::from_secs(30);
+/// Above this size, expired entries are pruned when caching a new `info`.
+const CACHE_PRUNE_THRESHOLD: usize = 256;
+
+struct Cache {
+    unreachable_until: Option<Instant>,
+    info: BTreeMap<(String, String), (Instant, Info)>,
+}
+
+impl Cache {
+    const fn new() -> Self {
+        Self {
+            unreachable_until: None,
+            info: BTreeMap::new(),
+        }
+    }
+
+    fn is_backed_off(&self, now: Instant) -> bool {
+        self.unreachable_until.is_some_and(|until| now < until)
+    }
+
+    fn mark_unreachable(&mut self, now: Instant) {
+        self.unreachable_until = Some(now + UNREACHABLE_BACKOFF);
+    }
+
+    fn mark_reachable(&mut self) {
+        self.unreachable_until = None;
+    }
+
+    fn get_info(&mut self, uuid: &str, world: &str, now: Instant) -> Option<Info> {
+        let key = (uuid.to_string(), world.to_string());
+        if let Some((cached_at, info)) = self.info.get(&key) {
+            if now.duration_since(*cached_at) < INFO_CACHE_TTL {
+                return Some(info.clone());
+            }
+            self.info.remove(&key);
+        }
+        None
+    }
+
+    fn put_info(&mut self, uuid: &str, world: &str, info: Info, now: Instant) {
+        if self.info.len() >= CACHE_PRUNE_THRESHOLD {
+            self.info
+                .retain(|_, (cached_at, _)| now.duration_since(*cached_at) < INFO_CACHE_TTL);
+        }
+        self.info
+            .insert((uuid.to_string(), world.to_string()), (now, info));
+    }
+
+    fn forget_player(&mut self, uuid: &str) {
+        self.info.retain(|(id, _), _| id != uuid);
+    }
+
+    fn clear(&mut self) {
+        self.unreachable_until = None;
+        self.info.clear();
+    }
+}
+
+static CACHE: Mutex<Cache> = Mutex::new(Cache::new());
+
+/// Drops cached PumboPerms info for one player (on join or leave).
+pub fn forget_player(uuid: &str) {
+    recover(CACHE.lock()).forget_player(uuid);
+}
+
+/// Clears the PumboPerms cache and unreachable backoff (on reload).
+pub fn clear_cache() {
+    recover(CACHE.lock()).clear();
+}
 
 /// What `hello` says PumboPerms can do.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
@@ -127,13 +205,32 @@ pub fn is_placeholder(name: &str) -> bool {
 }
 
 /// Sends one request and returns the reply's JSON when PumboPerms said `ok`.
-async fn ask(request: serde_json::Value) -> Option<serde_json::Value> {
+///
+/// Updates the unreachable backoff whenever the IPC call itself fails.
+async fn ask_raw(request: serde_json::Value) -> Option<serde_json::Value> {
     let message = serde_json::to_vec(&request).ok()?;
-    let reply = send_ipc_message(PERM_PLUGIN.to_string(), message)
-        .await
-        .ok()?
-        .ok()?;
+    let reply = match send_ipc_message(PERM_PLUGIN.to_string(), message).await {
+        Ok(Ok(reply)) => {
+            recover(CACHE.lock()).mark_reachable();
+            reply
+        }
+        Ok(Err(_)) => {
+            recover(CACHE.lock()).mark_reachable();
+            return None;
+        }
+        Err(_) => {
+            recover(CACHE.lock()).mark_unreachable(Instant::now());
+            return None;
+        }
+    };
     answer(&reply)
+}
+
+async fn ask(request: serde_json::Value) -> Option<serde_json::Value> {
+    if recover(CACHE.lock()).is_backed_off(Instant::now()) {
+        return None;
+    }
+    ask_raw(request).await
 }
 
 /// Reads the `ok` reply in `reply`, or [`None`] for an error or unreadable one.
@@ -149,22 +246,35 @@ fn decision(value: &serde_json::Value) -> Option<bool> {
 }
 
 /// Asks PumboPerms what it is and what it can do, or [`None`] when it is not
-/// loaded.
+/// loaded. Bypasses the unreachable backoff so `/tab info` and `/tab check`
+/// immediately notice a newly loaded PumboPerms.
 pub async fn hello() -> Option<Hello> {
-    let value = ask(serde_json::json!({"op": "hello"})).await?;
+    let value = ask_raw(serde_json::json!({"op": "hello"})).await?;
     serde_json::from_value(value).ok()
 }
 
 /// One player's rank, prefix, suffix, groups and meta, or [`None`] when
 /// PumboPerms cannot answer for them right now.
 pub async fn info(uuid: &str, world: &str) -> Option<Info> {
-    let value = ask(serde_json::json!({
+    let now = Instant::now();
+    {
+        let mut cache = recover(CACHE.lock());
+        if let Some(info) = cache.get_info(uuid, world, now) {
+            return Some(info);
+        }
+        if cache.is_backed_off(now) {
+            return None;
+        }
+    }
+    let value = ask_raw(serde_json::json!({
         "op": "info",
         "uuid": uuid,
         "world": world,
     }))
     .await?;
-    serde_json::from_value(value).ok()
+    let info: Info = serde_json::from_value(value).ok()?;
+    recover(CACHE.lock()).put_info(uuid, world, info.clone(), Instant::now());
+    Some(info)
 }
 
 /// Whether `node` is granted (`Some(true)`), denied (`Some(false)`), or left
@@ -335,5 +445,32 @@ mod tests {
         ] {
             assert!(!is_placeholder(name), "{name}");
         }
+    }
+
+    #[test]
+    fn cache_expires_info_and_backs_off_when_unreachable() {
+        let mut cache = Cache::new();
+        let start = Instant::now();
+        assert!(!cache.is_backed_off(start));
+
+        cache.mark_unreachable(start);
+        assert!(cache.is_backed_off(start + Duration::from_secs(1)));
+        assert!(!cache.is_backed_off(start + UNREACHABLE_BACKOFF));
+
+        cache.mark_reachable();
+        assert!(!cache.is_backed_off(start + Duration::from_secs(1)));
+
+        cache.put_info("u1", "world", info(), start);
+        assert!(cache.get_info("u1", "world", start).is_some());
+        assert!(cache.get_info("u1", "nether", start).is_none());
+        assert!(
+            cache
+                .get_info("u1", "world", start + INFO_CACHE_TTL)
+                .is_none()
+        );
+
+        cache.put_info("u1", "world", info(), start);
+        cache.forget_player("u1");
+        assert!(cache.get_info("u1", "world", start).is_none());
     }
 }

@@ -48,12 +48,13 @@ fn read<'a>(config: &Config, text: &'a str) -> (Test<'a>, bool) {
 
 /// Whether `name` is in a comma separated list, where a trailing `*` matches any ending.
 fn in_list(list: &str, name: &str) -> bool {
-    let name = name.to_ascii_lowercase();
     list.split(',').any(|entry| {
-        let entry = entry.trim().to_ascii_lowercase();
+        let entry = entry.trim();
         match entry.strip_suffix('*') {
-            Some(start) => name.starts_with(start),
-            None => name == entry,
+            Some(start) => name
+                .get(..start.len())
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case(start)),
+            None => name.eq_ignore_ascii_case(entry),
         }
     })
 }
@@ -266,6 +267,18 @@ mod tests {
         assert_eq!(count("group:admin; world:x; %ping%<5; permission:a"), 0);
         assert_eq!(count("group:admni"), 1);
         assert_eq!(count("misspelt-condition"), 1);
+    }
+
+    #[test]
+    fn in_list_matches_case_insensitively_and_wildcards_without_utf8_panics() {
+        assert!(in_list("lobby, arena*", "LOBBY"));
+        assert!(in_list("lobby, arena*", "Arena_01"));
+        assert!(!in_list("lobby, arena*", "world"));
+        assert!(in_list("*", "anything"));
+        assert!(in_list("é*", "élan"));
+        assert!(!in_list("a*", "é"));
+        assert!(in_list("A*", "aé"));
+        assert!(in_list("a, , b", ""));
     }
 
     #[test]

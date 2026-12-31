@@ -738,7 +738,7 @@ impl CommandHandler for Toggle {
                 "name a player: the console has no screen of its own",
             );
         };
-        choose(&sender, &server, &player, |choice| {
+        choose(&sender, &server, &player, after_toggle(self.0), |choice| {
             switch(choice, self.0, self.1)
         })
         .await
@@ -764,7 +764,7 @@ impl CommandHandler for ToggleOther {
         let Some(player) = server.get_player_by_name(&name) else {
             return soft_error(&sender, format!("{name} is not online."));
         };
-        choose(&sender, &server, &player, |choice| {
+        choose(&sender, &server, &player, after_toggle(self.0), |choice| {
             format!("{name}: {}", switch(choice, self.0, self.1))
         })
         .await
@@ -812,7 +812,7 @@ impl CommandHandler for Show {
                 },
             );
         };
-        choose(&sender, &server, &player, |choice| {
+        choose(&sender, &server, &player, After::Sidebar, |choice| {
             choice.scoreboard = true;
             choice.design = Some(design.name.clone());
             format!(
@@ -829,11 +829,26 @@ fn switch(choice: &mut players::Choice, feature: Feature, wanted: Option<bool>) 
     format!("{} {}", feature.name(), if now { "on" } else { "off" })
 }
 
+enum After {
+    Sidebar,
+    BossBar,
+    ActionBar,
+}
+
+fn after_toggle(feature: Feature) -> After {
+    match feature {
+        Feature::Scoreboard => After::Sidebar,
+        Feature::BossBar => After::BossBar,
+        Feature::ActionBar => After::ActionBar,
+    }
+}
+
 /// Changes a player's choices, saves them, and shows the result at once.
 async fn choose(
     sender: &CommandSender,
     server: &Server,
     player: &pumpkin_plugin_api::player::Player,
+    after: After,
     change: impl FnOnce(&mut players::Choice) -> String,
 ) -> Result<i32, CommandError> {
     let (Some(folder), Some(snapshot)) = (crate::data_folder(), state::snapshot()) else {
@@ -847,8 +862,17 @@ async fn choose(
             reply(sender, &format!("{message}, until the server restarts"));
         }
     }
-    let _update = state::UPDATE.lock().await;
-    tab::refresh_all(server, &snapshot).await;
+    match after {
+        After::Sidebar => {
+            let _update = state::UPDATE.lock().await;
+            tab::refresh_player(server, &snapshot, player).await;
+        }
+        After::BossBar => {
+            let _update = state::UPDATE.lock().await;
+            tab::refresh_all(server, &snapshot).await;
+        }
+        After::ActionBar => {}
+    }
     Ok(0)
 }
 

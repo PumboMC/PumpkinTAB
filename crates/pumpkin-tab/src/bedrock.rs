@@ -9,7 +9,14 @@ use pumpkin_plugin_api::{
     scoreboard::{BedrockDisplaySlot, BedrockSortOrder},
 };
 
-static TITLES: Mutex<BTreeMap<String, (String, String)>> = Mutex::new(BTreeMap::new());
+#[derive(Clone, PartialEq, Eq)]
+struct Sent {
+    location: String,
+    title: String,
+    lines: BTreeMap<String, i32>,
+}
+
+static TITLES: Mutex<BTreeMap<String, Sent>> = Mutex::new(BTreeMap::new());
 
 /// Bedrock supports legacy codes, but not Java hex colors.
 fn legacy(value: &str) -> String {
@@ -63,26 +70,48 @@ pub fn render(player: &Player, title: &str, lines: Vec<(usize, String, i32)>) {
     let world = player.get_world();
     let location = format!("{}/{}", world.get_name(), world.get_dimension());
     let title = legacy(title);
-    let previous = TITLES
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .insert(key, (location.clone(), title.clone()));
+    let wanted: BTreeMap<String, i32> = lines
+        .into_iter()
+        .map(|(index, text, score)| (format!("{}{}", line_key(index), legacy(&text)), score))
+        .collect();
+    let previous = {
+        let mut cache = TITLES.lock().unwrap_or_else(|e| e.into_inner());
+        if cache.get(&key).is_some_and(|sent| {
+            sent.location == location && sent.title == title && sent.lines == wanted
+        }) {
+            return;
+        }
+        cache.insert(
+            key,
+            Sent {
+                location: location.clone(),
+                title: title.clone(),
+                lines: wanted.clone(),
+            },
+        )
+    };
     let board = client.get_scoreboard();
     let exists = board.has_objective(OBJECTIVE);
-    let changed_world = previous.as_ref().is_some_and(|(old, _)| old != &location);
+    let changed_world = previous
+        .as_ref()
+        .is_some_and(|old| old.location != location);
     if changed_world && exists {
         board.remove_objective(OBJECTIVE);
     }
     if !exists || changed_world {
         board.add_objective(OBJECTIVE, &title, BedrockSortOrder::Descending);
         board.set_display_slot(BedrockDisplaySlot::Sidebar, OBJECTIVE);
-    } else if previous.as_ref().is_none_or(|(_, old)| old != &title) {
+        for (name, score) in wanted {
+            board.update_score(&name, OBJECTIVE, score);
+        }
+        return;
+    }
+    if previous.as_ref().is_none_or(|old| old.title != title) {
         board.update_objective(OBJECTIVE, &title, BedrockSortOrder::Descending);
     }
-    let wanted: BTreeMap<String, i32> = lines
-        .into_iter()
-        .map(|(index, text, score)| (format!("{}{}", line_key(index), legacy(&text)), score))
-        .collect();
+    if previous.as_ref().is_some_and(|old| old.lines == wanted) {
+        return;
+    }
     let current: BTreeMap<String, i32> =
         board.get_objective_scores(OBJECTIVE).into_iter().collect();
     for name in current.keys() {

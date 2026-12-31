@@ -165,8 +165,8 @@ pub enum Segment<'a> {
 /// `%perm_group%` work, and they are **not** lower-cased: the provider matches
 /// placeholder ids case-insensitively but folds only ASCII, and leaving the
 /// author's casing alone keeps a diagnostic readable.
-pub fn segment(template: &str) -> Vec<Segment<'_>> {
-    let mut segments = Vec::new();
+/// Calls `on_segment(slice, is_placeholder)` for each literal or `%name%` span.
+fn scan_segments<'a>(template: &'a str, mut on_segment: impl FnMut(&'a str, bool)) {
     let bytes = template.as_bytes();
     let mut start = 0;
     let mut index = 0;
@@ -196,16 +196,53 @@ pub fn segment(template: &str) -> Vec<Segment<'_>> {
             continue;
         }
         if start < index {
-            segments.push(Segment::Text(&template[start..index]));
+            on_segment(&template[start..index], false);
         }
-        segments.push(Segment::Placeholder(name.to_string()));
+        on_segment(name, true);
         index = end + 1;
         start = index;
     }
 
     if start < template.len() {
-        segments.push(Segment::Text(&template[start..]));
+        on_segment(&template[start..], false);
     }
+}
+
+/// Counts `%name%` placeholders in `template` without allocating.
+pub fn count_placeholders(template: &str) -> usize {
+    if !template.contains('%') {
+        return 0;
+    }
+    let mut count = 0;
+    scan_segments(template, |_, is_placeholder| {
+        if is_placeholder {
+            count += 1;
+        }
+    });
+    count
+}
+
+/// Visits each `%name%` placeholder in `template` in order without allocating a `Vec<Segment>`.
+pub fn for_each_placeholder<'a>(template: &'a str, mut on_name: impl FnMut(&'a str)) {
+    if !template.contains('%') {
+        return;
+    }
+    scan_segments(template, |slice, is_placeholder| {
+        if is_placeholder {
+            on_name(slice);
+        }
+    });
+}
+
+pub fn segment(template: &str) -> Vec<Segment<'_>> {
+    let mut segments = Vec::new();
+    scan_segments(template, |slice, is_placeholder| {
+        if is_placeholder {
+            segments.push(Segment::Placeholder(slice.to_string()));
+        } else {
+            segments.push(Segment::Text(slice));
+        }
+    });
     segments
 }
 
@@ -242,20 +279,33 @@ fn is_reference(inner: &str) -> bool {
 /// behaviour: a typo has to be visible, and blanking it would hide both the typo
 /// and the fact that something is missing.
 pub fn substitute(template: &str, resolve: impl Fn(&str) -> Option<String>) -> String {
-    let mut out = String::with_capacity(template.len());
-    for segment in segment(template) {
-        match segment {
-            Segment::Text(text) => out.push_str(text),
-            Segment::Placeholder(name) => match resolve(&name) {
-                Some(value) => out.push_str(&value),
-                None => {
-                    out.push('%');
-                    out.push_str(&name);
-                    out.push('%');
-                }
-            },
-        }
+    if !template.contains('%') {
+        return template.to_string();
     }
+    let mut out = String::with_capacity(template.len());
+    let mut cache: Vec<(&str, Option<String>)> = Vec::new();
+    scan_segments(template, |slice, is_placeholder| {
+        if !is_placeholder {
+            out.push_str(slice);
+            return;
+        }
+        let value = match cache.iter().position(|(cached, _)| *cached == slice) {
+            Some(index) => cache[index].1.as_deref(),
+            None => {
+                let resolved = resolve(slice);
+                cache.push((slice, resolved));
+                cache.last().and_then(|(_, value)| value.as_deref())
+            }
+        };
+        match value {
+            Some(value) => out.push_str(value),
+            None => {
+                out.push('%');
+                out.push_str(slice);
+                out.push('%');
+            }
+        }
+    });
     out
 }
 
@@ -489,17 +539,239 @@ fn legacy_colour(code: char) -> Option<Colour> {
         .map(|(_, colour)| *colour)
 }
 
+#[derive(Clone, Copy, Default)]
+struct ColourFrame {
+    colour: Option<Colour>,
+    gradient_end: Option<Colour>,
+    group: bool,
+}
+
+impl ColourFrame {
+    fn trailing(self) -> Option<Colour> {
+        self.gradient_end.or(self.colour)
+    }
+}
+
+enum ColourEffect {
+    Colour(Colour),
+    GradientEnd(Colour),
+    NeutralPush,
+    Reset,
+    Pop,
+}
+
+fn colour_effect(tag: &Tag<'_>) -> Option<ColourEffect> {
+    if tag.argument.is_none() && is_any(tag.name, &["reset", "r"]) {
+        return Some(ColourEffect::Reset);
+    }
+    if tag.closing {
+        if tag.argument.is_none() && known_tag(tag.name) {
+            return Some(ColourEffect::Pop);
+        }
+        return None;
+    }
+    if let Some(colour) = colour_of(tag) {
+        return Some(ColourEffect::Colour(colour));
+    }
+    if let Some(_flag) = style_flag(tag.name) {
+        return switch(tag.argument).map(|_| ColourEffect::NeutralPush);
+    }
+    if is_any(tag.name, &["gradient"]) {
+        let mut last = None;
+        let mut count = 0usize;
+        for part in tag.argument?.split(':') {
+            let part = unquote(part);
+            let colour = named_colour(part).or_else(|| hex_colour(part))?;
+            last = Some(colour);
+            count += 1;
+        }
+        return (count >= 2).then(|| ColourEffect::GradientEnd(last.expect("count >= 2")));
+    }
+    if tag.argument.is_none() && is_any(tag.name, &["rainbow"]) {
+        return Some(ColourEffect::NeutralPush);
+    }
+    if is_any(tag.name, &["click"]) {
+        let (action, payload) = tag.argument?.split_once(':')?;
+        if unquote(payload).is_empty() {
+            return None;
+        }
+        return is_any(
+            action,
+            &[
+                "open_url",
+                "run_command",
+                "suggest_command",
+                "copy_to_clipboard",
+            ],
+        )
+        .then_some(ColourEffect::NeutralPush);
+    }
+    if is_any(tag.name, &["hover"]) {
+        let (action, _) = tag.argument?.split_once(':')?;
+        return is_any(action, &["show_text"]).then_some(ColourEffect::NeutralPush);
+    }
+    let argument = tag.argument?;
+    if is_any(tag.name, &["font"]) && !unquote(argument).is_empty() {
+        return Some(ColourEffect::NeutralPush);
+    }
+    if is_any(tag.name, &["insert"]) {
+        return Some(ColourEffect::NeutralPush);
+    }
+    None
+}
+
+fn is_code_prefix(ch: char) -> bool {
+    ch == CODE || ch == '\u{a7}'
+}
+
+fn read_colour_code(input: &str, at: usize) -> Option<(Option<Option<Colour>>, usize)> {
+    let rest = input.get(at..)?;
+    let prefix = rest.chars().next()?;
+    if !is_code_prefix(prefix) {
+        return None;
+    }
+    let after = &rest[prefix.len_utf8()..];
+    let next = after.chars().next()?;
+    if is_code_prefix(next) {
+        return Some((None, prefix.len_utf8() + next.len_utf8()));
+    }
+    if next == '#' {
+        if let Some(hex) = after.get(1..7)
+            && is_hex_colour(hex)
+        {
+            let colour = Colour::Rgb(
+                u8::from_str_radix(&hex[0..2], 16).unwrap_or_default(),
+                u8::from_str_radix(&hex[2..4], 16).unwrap_or_default(),
+                u8::from_str_radix(&hex[4..6], 16).unwrap_or_default(),
+            );
+            return Some((Some(Some(colour)), prefix.len_utf8() + 1 + 6));
+        }
+        return Some((None, prefix.len_utf8()));
+    }
+    if next == 'x' || next == 'X' {
+        let mut cursor = prefix.len_utf8() + next.len_utf8();
+        let mut rgb = [0u8; 6];
+        for slot in &mut rgb {
+            let chunk = input.get(at + cursor..)?;
+            let sep = chunk.chars().next()?;
+            if !is_code_prefix(sep) {
+                return Some((None, prefix.len_utf8()));
+            }
+            let digit_str = &chunk[sep.len_utf8()..];
+            let digit = digit_str.chars().next()?;
+            if !digit.is_ascii_hexdigit() {
+                return Some((None, prefix.len_utf8()));
+            }
+            *slot = digit as u8;
+            cursor += sep.len_utf8() + digit.len_utf8();
+        }
+        let hex = std::str::from_utf8(&rgb).ok()?;
+        let colour = Colour::Rgb(
+            u8::from_str_radix(&hex[0..2], 16).unwrap_or_default(),
+            u8::from_str_radix(&hex[2..4], 16).unwrap_or_default(),
+            u8::from_str_radix(&hex[4..6], 16).unwrap_or_default(),
+        );
+        return Some((Some(Some(colour)), cursor));
+    }
+    let lower = next.to_ascii_lowercase();
+    let step = prefix.len_utf8() + next.len_utf8();
+    match lower {
+        '0'..='9' | 'a'..='f' => Some((Some(legacy_colour(lower)), step)),
+        'r' => Some((Some(None), step)),
+        'l' | 'o' | 'n' | 'm' | 'k' => Some((None, step)),
+        _ => Some((None, prefix.len_utf8())),
+    }
+}
+
 /// The colour text written straight after `rendered` would have.
+///
+/// Tracks only the active colour/gradient frame stack without building a full
+/// [`tree`] AST or copying the input string.
 pub fn trailing_colour(rendered: &str) -> Option<Colour> {
-    let runs = tree(&format!("{}.", rendered.replace('\u{a7}', "&")));
-    let mut run = runs.last()?;
-    while let Some(child) = run.children.last() {
-        run = child;
+    if !rendered.contains([CODE, '\u{a7}', '<', GROUP_OPEN, GROUP_CLOSE]) {
+        return None;
     }
-    match &run.style.gradient {
-        Some(stops) => stops.last().copied(),
-        None => run.style.colour,
+    let mut current = ColourFrame::default();
+    let mut stack: Vec<ColourFrame> = Vec::new();
+    let mut index = 0;
+
+    while index < rendered.len() {
+        let ch = rendered[index..].chars().next().unwrap_or('\u{fffd}');
+
+        if ch == '<'
+            && let Some(tag) = read_tag(rendered, index)
+            && let Some(effect) = colour_effect(&tag)
+        {
+            match effect {
+                ColourEffect::Colour(colour) => {
+                    stack.push(current);
+                    current.colour = Some(colour);
+                    current.group = false;
+                }
+                ColourEffect::GradientEnd(stop) => {
+                    stack.push(current);
+                    current.gradient_end = Some(stop);
+                    current.group = false;
+                }
+                ColourEffect::NeutralPush => {
+                    stack.push(current);
+                    current.group = false;
+                }
+                ColourEffect::Reset => {
+                    current.colour = None;
+                    current.gradient_end = None;
+                }
+                ColourEffect::Pop => {
+                    if !stack.is_empty()
+                        && !current.group
+                        && let Some(outer) = stack.pop()
+                    {
+                        current = outer;
+                    }
+                }
+            }
+            index = tag.end;
+            continue;
+        }
+
+        if ch == GROUP_OPEN {
+            stack.push(current);
+            current.group = true;
+            index += ch.len_utf8();
+            continue;
+        }
+        if ch == GROUP_CLOSE {
+            while let Some(outer) = stack.pop() {
+                let was_group = current.group;
+                current = outer;
+                if was_group {
+                    break;
+                }
+            }
+            index += ch.len_utf8();
+            continue;
+        }
+
+        if is_code_prefix(ch)
+            && let Some((change, read)) = read_colour_code(rendered, index)
+        {
+            if let Some(colour) = change {
+                match colour {
+                    Some(colour) => current.colour = Some(colour),
+                    None => {
+                        current.colour = None;
+                        current.gradient_end = None;
+                    }
+                }
+            }
+            index += read;
+            continue;
+        }
+
+        index += ch.len_utf8();
     }
+
+    current.trailing()
 }
 
 /// Whether `name` is one of `names`, without regard to case.
@@ -1823,41 +2095,36 @@ fn is_code(ch: char) -> bool {
 /// is what its own documentation and tests use, and being explicit costs
 /// nothing.
 pub fn escape(input: &str) -> String {
+    if !input.contains(CODE) {
+        return input.to_string();
+    }
     let mut out = String::with_capacity(input.len());
-    let chars: Vec<char> = input.chars().collect();
-    let mut index = 0;
+    let mut rest = input;
 
-    while index < chars.len() {
-        if chars[index] != CODE {
-            out.push(chars[index]);
-            index += 1;
+    while let Some(pos) = rest.find(CODE) {
+        out.push_str(&rest[..pos]);
+        rest = &rest[pos..];
+        let after = &rest[CODE.len_utf8()..];
+
+        if let Some(hex_rest) = after.strip_prefix('#')
+            && let Some(hex) = hex_rest.get(..6)
+            && is_hex_colour(hex)
+        {
+            out.push(CODE);
+            out.push('x');
+            for digit in hex.bytes() {
+                out.push(CODE);
+                out.push((digit as char).to_ascii_lowercase());
+            }
+            rest = &hex_rest[6..];
             continue;
         }
 
-        if chars.get(index + 1) == Some(&'#') {
-            // `slice::get` is used rather than indexing, so a `&#` at the very
-            // end of the string cannot panic. A short read is not a colour, and
-            // falls through to the escaping below, which leaves the text alone.
-            let hex: String = chars
-                .get(index + 2..index + 8)
-                .map_or_else(String::new, |digits| digits.iter().copied().collect());
-            if is_hex_colour(&hex) {
-                out.push(CODE);
-                out.push('x');
-                for digit in hex.chars() {
-                    out.push(CODE);
-                    out.push(digit.to_ascii_lowercase());
-                }
-                index += 8;
-                continue;
-            }
-        }
-
-        match chars.get(index + 1) {
-            Some(&next) if is_code(next) => {
+        match after.chars().next() {
+            Some(next) if is_code(next) => {
                 out.push(CODE);
                 out.push(next.to_ascii_lowercase());
-                index += 2;
+                rest = &after[next.len_utf8()..];
             }
             // A trailing '&' with nothing after it, or an '&' in front of
             // ordinary text. Doubling it is the parser's own escape: splitting
@@ -1865,11 +2132,12 @@ pub fn escape(input: &str) -> String {
             _ => {
                 out.push(CODE);
                 out.push(CODE);
-                index += 1;
+                rest = after;
             }
         }
     }
 
+    out.push_str(rest);
     out
 }
 
@@ -1912,10 +2180,16 @@ pub fn join_lines(lines: &[&str]) -> String {
 /// produces for a legacy string too (`legacy.rs:37-44`) and keeps the tab list,
 /// the sidebar and the bar looking the same as they did.
 pub fn component(rendered: &str) -> TextComponent {
+    component_from_runs(&tree(rendered))
+}
+
+/// Builds a [`TextComponent`] from already-parsed [`Run`]s so callers can reuse
+/// the parsed tree across multiple recipients.
+pub fn component_from_runs(runs: &[Run]) -> TextComponent {
     let root = Style::default();
     let mut component = TextComponent::text("");
-    for run in tree(rendered) {
-        component = component.add_child(build(&run, &root));
+    for run in runs {
+        component = component.add_child(build(run, &root));
     }
     component
 }
@@ -2877,5 +3151,81 @@ mod tests {
     fn lines_join_with_newlines() {
         assert_eq!(join_lines(&["a", "b", "c"]), "a\nb\nc");
         assert_eq!(join_lines(&[]), "");
+    }
+
+    #[test]
+    fn substitute_memoizes_repeated_placeholder_names() {
+        let calls = std::cell::Cell::new(0);
+        let rendered = substitute("%a%-%b%-%a%-%missing%-%missing%-%a%", |name| {
+            calls.set(calls.get() + 1);
+            match name {
+                "a" => Some("1".to_string()),
+                "b" => Some("2".to_string()),
+                _ => None,
+            }
+        });
+        assert_eq!(rendered, "1-2-1-%missing%-%missing%-1");
+        assert_eq!(calls.get(), 3);
+        assert_eq!(substitute("plain text", |_| panic!("unused")), "plain text");
+    }
+
+    #[test]
+    fn trailing_colour_matches_tree_across_styles_and_nesting() {
+        fn via_tree(rendered: &str) -> Option<Colour> {
+            let runs = tree(&format!("{}.", rendered.replace('\u{a7}', "&")));
+            let mut run = runs.last()?;
+            while let Some(child) = run.children.last() {
+                run = child;
+            }
+            match &run.style.gradient {
+                Some(stops) => stops.last().copied(),
+                None => run.style.colour,
+            }
+        }
+
+        for sample in [
+            "",
+            "plain text",
+            "&a[VIP] ",
+            "&7[&cOwner&7] &6",
+            "\u{a7}7[\u{a7}cOwner\u{a7}7] \u{a7}9",
+            "&#ff5050Hi",
+            "&x&f&f&5&0&5&0Hi",
+            "\u{a7}x\u{a7}1\u{a7}2\u{a7}3\u{a7}4\u{a7}5\u{a7}6",
+            "&c&lBold",
+            "&cRed&rPlain",
+            "&&aNotColour",
+            "<red><bold>Hi</bold>",
+            "<red><blue>Hi</blue>",
+            "<red>Hi<reset>",
+            "<gradient:red:blue>Hi",
+            "<gradient:red:blue>Hi</gradient>",
+            "<red><gradient:gold:green>Hi</gradient>",
+            "<gradient:red:blue>&r",
+            "<gradient:red:blue><yellow>Hi",
+            "<gold><click:run_command:\"/hi\">Hi</click>",
+            "<red>\u{fde0}<blue>Hi\u{fde1}",
+            "<red>\u{fde0}<bold><green>Hi\u{fde1}",
+            "</bold><aqua>X",
+            "<not_a_tag>&e",
+            "&#1234",
+            "&x&1&2",
+        ] {
+            assert_eq!(
+                trailing_colour(sample),
+                via_tree(sample),
+                "mismatch for {sample:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn escape_handles_codes_hex_and_trailing_ampersands() {
+        assert_eq!(escape("plain text"), "plain text");
+        assert_eq!(escape("&A&lBold"), "&a&lBold");
+        assert_eq!(escape("&#FF00aaHi"), "&x&f&f&0&0&a&aHi");
+        assert_eq!(escape("&#FF00aé"), "&&#FF00aé");
+        assert_eq!(escape("a & b &"), "a && b &&");
+        assert_eq!(escape("&&a"), "&&&a");
     }
 }

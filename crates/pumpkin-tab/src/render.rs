@@ -121,6 +121,7 @@
 //! once-a-second refresh is a hang. Anything else may nest up to [`MAX_DEPTH`]
 //! levels, whether it is reached directly, from a frame or from another condition.
 
+use std::cell::OnceCell;
 use std::collections::{BTreeMap, BTreeSet};
 
 use pumpkin_plugin_api::Server;
@@ -130,7 +131,7 @@ use pumpkin_plugin_api::player::Player;
 
 use crate::{
     config::{Animation, Config},
-    text::{self, Segment},
+    text,
 };
 
 /// The prefix that marks an animation reference.
@@ -288,6 +289,22 @@ impl Default for Clock {
     }
 }
 
+/// Host and clock lookups memoized for the life of one [`View`].
+#[derive(Default)]
+pub struct ViewCache {
+    server_name: OnceCell<Option<String>>,
+    online: OnceCell<Option<String>>,
+    max_players: OnceCell<Option<String>>,
+    tps: OnceCell<Option<String>>,
+    mspt: OnceCell<Option<String>>,
+    world: OnceCell<Option<String>>,
+    worldonline: OnceCell<Option<String>>,
+    dimension: OnceCell<Option<String>>,
+    uptime: OnceCell<String>,
+    time: OnceCell<String>,
+    date: OnceCell<String>,
+}
+
 /// Everything a template can be resolved against.
 pub struct View<'a> {
     /// The configuration, for groups and animations.
@@ -318,6 +335,8 @@ pub struct View<'a> {
     pub foreign: BTreeMap<String, String>,
     /// PumboPerms' answer for this viewer, when it is loaded and has one.
     pub perms: Option<crate::perms::Info>,
+    /// Memoized host and clock values for this view.
+    pub cache: ViewCache,
 }
 
 impl<'a> View<'a> {
@@ -332,12 +351,16 @@ impl<'a> View<'a> {
             permissions: BTreeMap::new(),
             foreign: BTreeMap::new(),
             perms: None,
+            cache: ViewCache::default(),
         }
     }
 }
 
 impl View<'_> {
     pub async fn read_permissions(&mut self, nodes: &BTreeSet<String>) {
+        if nodes.is_empty() {
+            return;
+        }
         let Some(player) = self.player else { return };
         for node in nodes {
             let held = player.has_permission(node.clone()).await;
@@ -443,7 +466,11 @@ impl View<'_> {
                 0 => None,
                 millis => Some(millis.to_string()),
             }),
-            "world" => player.map(|player| player.get_world().get_name()),
+            "world" => self
+                .cache
+                .world
+                .get_or_init(|| player.map(|player| player.get_world().get_name()))
+                .clone(),
             "uuid" => player.map(|player| pumpkin_plugin_api::uuid::to_string(player.get_id())),
             // The op level, as the number the config uses, so
             // `%permission_level%>=2` means exactly what `op-level-groups`'s
@@ -469,20 +496,38 @@ impl View<'_> {
             // point: a prefix defined in two places is a prefix that will
             // disagree with itself.
             "group" => group.map(str::to_string),
-            "online" => Some(self.server?.get_player_count().to_string()),
-            "max_players" => Some(self.server?.get_max_players().to_string()),
+            "online" => self
+                .cache
+                .online
+                .get_or_init(|| Some(self.server?.get_player_count().to_string()))
+                .clone(),
+            "max_players" => self
+                .cache
+                .max_players
+                .get_or_init(|| Some(self.server?.get_max_players().to_string()))
+                .clone(),
             // The host has a call for this rather than it being counted by hand:
             // `get-player-count-in-world` reads the world's own player set
             // (`server.rs:227`). It takes the world handle by value, so the
             // handle is fetched fresh and cannot be reused afterwards.
-            "worldonline" => player.and_then(|player| {
-                Some(
-                    self.server?
-                        .get_player_count_in_world(player.get_world())
-                        .to_string(),
-                )
-            }),
-            "server_name" => Some(self.server?.get_motd()),
+            "worldonline" => self
+                .cache
+                .worldonline
+                .get_or_init(|| {
+                    player.and_then(|player| {
+                        Some(
+                            self.server?
+                                .get_player_count_in_world(player.get_world())
+                                .to_string(),
+                        )
+                    })
+                })
+                .clone(),
+            "server_name" => self
+                .cache
+                .server_name
+                .get_or_init(|| Some(self.server?.get_motd()))
+                .clone(),
             // **Clamped, and not by choice.** The host computes `get_tps()` as
             // `1000.0 / mspt` with no ceiling (`server/mod.rs:1213`), so a server
             // doing 3.84 ms a tick reports `260.61`. That is the tick rate it
@@ -494,13 +539,25 @@ impl View<'_> {
             // Only the fast case is affected - anything slower than 20 is already
             // reported correctly - so this leaves a struggling server's number
             // alone and only stops an idle one from claiming 260.
-            "tps" => Some(format!("{:.2}", self.server?.get_tps().min(MAX_TPS))),
-            "mspt" => Some(format!("{:.2}", self.server?.get_mspt())),
+            "tps" => self
+                .cache
+                .tps
+                .get_or_init(|| Some(format!("{:.2}", self.server?.get_tps().min(MAX_TPS))))
+                .clone(),
+            "mspt" => self
+                .cache
+                .mspt
+                .get_or_init(|| Some(format!("{:.2}", self.server?.get_mspt())))
+                .clone(),
             // Block coordinates, as the debug screen rounds them.
             "x" => player.map(|player| player.get_position().0.floor().to_string()),
             "y" => player.map(|player| player.get_position().1.floor().to_string()),
             "z" => player.map(|player| player.get_position().2.floor().to_string()),
-            "dimension" => player.map(|player| player.get_world().get_dimension()),
+            "dimension" => self
+                .cache
+                .dimension
+                .get_or_init(|| player.map(|player| player.get_world().get_dimension()))
+                .clone(),
             "max_health" => player.map(|player| player.get_max_health().ceil().to_string()),
             "food" => player.map(|player| player.get_food_level().to_string()),
             "pingcolor" => {
@@ -511,15 +568,28 @@ impl View<'_> {
                 let ping = player.map(Player::get_ping).filter(|ping| *ping > 0)?;
                 Some(format!("{}{ping}", self.config.ping_colors.colour(ping)))
             }
-            "uptime" => Some(crate::time::duration(self.clock.elapsed_ms() / 1000)),
-            "time" => Some(crate::time::format(
-                &self.config.time.time_format,
-                self.local_seconds(),
-            )),
-            "date" => Some(crate::time::format(
-                &self.config.time.date_format,
-                self.local_seconds(),
-            )),
+            "uptime" => Some(
+                self.cache
+                    .uptime
+                    .get_or_init(|| crate::time::duration(self.clock.elapsed_ms() / 1000))
+                    .clone(),
+            ),
+            "time" => Some(
+                self.cache
+                    .time
+                    .get_or_init(|| {
+                        crate::time::format(&self.config.time.time_format, self.local_seconds())
+                    })
+                    .clone(),
+            ),
+            "date" => Some(
+                self.cache
+                    .date
+                    .get_or_init(|| {
+                        crate::time::format(&self.config.time.date_format, self.local_seconds())
+                    })
+                    .clone(),
+            ),
             // `meta:<key>` is the one PumboPerms placeholder with an argument, so
             // it is matched by prefix before the aliases bring the rest here.
             "pumboperms_prefix" => self.pumboperms("prefix", None),
@@ -602,10 +672,7 @@ pub fn has_placeholder(text: &str) -> bool {
 /// a `String` per placeholder to throw it away would be the more expensive way of
 /// asking. [`the_names_and_the_count_agree`] is what stops the two drifting.
 pub fn count_placeholders(text: &str) -> usize {
-    text::segment(text)
-        .iter()
-        .filter(|segment| matches!(segment, Segment::Placeholder(_)))
-        .count()
+    text::count_placeholders(text)
 }
 
 /// Removes every `autohide` placeholder that came back unresolved.
@@ -629,25 +696,33 @@ pub fn hide_unresolved(rendered: &str, autohide: &[String]) -> String {
         return rendered.to_string();
     }
     let mut out = rendered.to_string();
+    let mut removed = false;
     for name in autohide {
+        if !out.contains('%') {
+            break;
+        }
         // The config spells a placeholder the way it appears in a template,
         // `%perm_prefix%`, while the name itself is `perm_prefix`. Both spellings
         // are stripped to the bare name here, because an admin copying a
         // placeholder out of `format:` writes the wrapped one and an autohide
         // that silently matched nothing would look exactly like one that is off.
         let name = name.trim_matches('%');
-        if name.is_empty() {
+        if name.is_empty() || !out.contains(name) {
             continue;
-        }
-        // A trailing space goes with the placeholder, or a middle-placed one
-        // leaves a double space behind.
-        let padded = format!("%{name}% ");
-        if out.contains(&padded) {
-            out = out.replace(&padded, "");
         }
         let bare = format!("%{name}%");
         if out.contains(&bare) {
-            out = out.replace(&bare, "");
+            removed = true;
+            // Remove each `%{name}%` along with a single trailing space if present.
+            let mut next = String::with_capacity(out.len());
+            let mut rest = out.as_str();
+            while let Some(at) = rest.find(&bare) {
+                next.push_str(&rest[..at]);
+                let after = &rest[at + bare.len()..];
+                rest = after.strip_prefix(' ').unwrap_or(after);
+            }
+            next.push_str(rest);
+            out = next;
         }
     }
 
@@ -660,33 +735,31 @@ pub fn hide_unresolved(rendered: &str, autohide: &[String]) -> String {
     // unconditionally deleted those rows - but only when the block also held a
     // `%`, so the same header kept its spacer until an unrelated placeholder
     // elsewhere in it stopped resolving. That is worse than either behaviour.
-    let removed = out != rendered;
     if removed {
         // A placeholder at the very start leaves the space that followed it, and
         // one at the very end leaves the space before it.
-        out = out.strip_prefix(' ').unwrap_or(&out).to_string();
-        out = out.strip_suffix(' ').unwrap_or(&out).to_string();
+        if out.starts_with(' ') {
+            out.remove(0);
+        }
+        if out.ends_with(' ') {
+            out.pop();
+        }
     }
     out
 }
 
 /// The `%name%` still in `text`, without the `%` signs, in the order written.
 ///
-/// Owned rather than borrowed, because [`text::segment`] hands back the names by
-/// value and the only alternative is a lifetime threaded through for a call that
-/// runs once per refresh on a handful of names.
-///
 /// Deliberately the same set [`count_placeholders`] counts: the report has to be
 /// able to name every placeholder the count says is there, and a name the count
 /// does not see is a name an admin would never be shown.
 pub fn placeholder_names(text: &str) -> Vec<String> {
-    text::segment(text)
-        .iter()
-        .filter_map(|segment| match segment {
-            Segment::Placeholder(name) => Some(name.clone()),
-            Segment::Text(_) => None,
-        })
-        .collect()
+    if !text.contains('%') {
+        return Vec::new();
+    }
+    let mut names = Vec::new();
+    text::for_each_placeholder(text, |name| names.push(name.to_string()));
+    names
 }
 
 /// The `conditions:` section, by the name `%condition:<name>%` writes.
@@ -842,7 +915,11 @@ impl Operator {
 /// it. Anything unparseable is `0`, which is TAB's behaviour and the reason the
 /// unresolved report exists.
 fn number(side: &str) -> f64 {
-    side.replace(',', "").parse().unwrap_or(0.0)
+    if side.contains(',') {
+        side.replace(',', "").parse().unwrap_or(0.0)
+    } else {
+        side.parse().unwrap_or(0.0)
+    }
 }
 
 /// One condition expression, as written in the config.
@@ -904,7 +981,7 @@ impl Expression {
     ///
     /// A `%name|fallback%` is the one placeholder that can hold a symbol, which is why
     /// the search looks for one outside every `%…%` rather than anywhere.
-    fn compile(&self) -> Option<Compiled> {
+    fn compile(&self) -> Option<Compiled<'_>> {
         for operator in OPERATORS {
             if !self.text.contains(operator.symbol()) {
                 continue;
@@ -928,10 +1005,7 @@ impl Expression {
                 continue;
             };
             let node = node.trim();
-            return (!node.is_empty()).then(|| Compiled::Permission {
-                node: node.to_string(),
-                held,
-            });
+            return (!node.is_empty()).then_some(Compiled::Permission { node, held });
         }
         None
     }
@@ -939,7 +1013,7 @@ impl Expression {
     /// The permission node the expression checks, if it is a node check.
     pub fn node(&self) -> Option<String> {
         match self.compile()? {
-            Compiled::Permission { node, .. } => Some(node),
+            Compiled::Permission { node, .. } => Some(node.to_string()),
             Compiled::Compare { .. } => None,
         }
     }
@@ -955,36 +1029,47 @@ impl Expression {
     }
 
     fn test_in(&self, view: &View<'_>, path: &Path<'_>) -> Option<bool> {
-        let resolve = |side: &str| {
-            text::substitute(side, |name| {
-                with_fallback(name, |name| view.raw_in(name, path))
-            })
-        };
+        fn resolve_side<'a>(
+            side: &'a str,
+            view: &View<'_>,
+            path: &Path<'_>,
+        ) -> std::borrow::Cow<'a, str> {
+            if side.contains('%') {
+                std::borrow::Cow::Owned(text::substitute(side, |name| {
+                    with_fallback(name, |name| view.raw_in(name, path))
+                }))
+            } else {
+                std::borrow::Cow::Borrowed(side)
+            }
+        }
         match self.compile()? {
             Compiled::Permission { node, held } => {
-                view.permissions.get(&node).map(|value| *value == held)
+                view.permissions.get(node).map(|value| *value == held)
             }
             Compiled::Compare {
                 operator,
                 left,
                 right,
-            } => Some(operator.evaluate(&resolve(&left), &resolve(&right))),
+            } => Some(operator.evaluate(
+                &resolve_side(left, view, path),
+                &resolve_side(right, view, path),
+            )),
         }
     }
 }
 
 /// What an [`Expression`] compiles to.
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum Compiled {
+enum Compiled<'a> {
     /// `left <operator> right`, both sides as written.
     Compare {
         operator: Operator,
-        left: String,
-        right: String,
+        left: &'a str,
+        right: &'a str,
     },
     /// A node check: `permission:<node>`, or `!permission:<node>` when the node
     /// must **not** be held.
-    Permission { node: String, held: bool },
+    Permission { node: &'a str, held: bool },
 }
 
 /// The two sides of `text` around the first `symbol` outside a `%…%`.
@@ -992,16 +1077,13 @@ enum Compiled {
 /// The percent guard is what keeps `%a%=b` from splitting on an `=` that belongs
 /// to nothing, and is also why a `%` in a condition expression has to be
 /// balanced - which every real placeholder is.
-fn split(text: &str, symbol: &str) -> Option<(String, String)> {
+fn split<'a>(text: &'a str, symbol: &str) -> Option<(&'a str, &'a str)> {
     let mut inside = false;
     for (index, ch) in text.char_indices() {
         if ch == '%' {
             inside = !inside;
         } else if !inside && text[index..].starts_with(symbol) {
-            return Some((
-                text[..index].trim().to_string(),
-                text[index + symbol.len()..].trim().to_string(),
-            ));
+            return Some((text[..index].trim(), text[index + symbol.len()..].trim()));
         }
     }
     None
@@ -1153,8 +1235,8 @@ mod tests {
             Expression::new("%a|<none>%=<none>").compile(),
             Some(Compiled::Compare {
                 operator: Operator::Equals,
-                left: "%a|<none>%".to_string(),
-                right: "<none>".to_string(),
+                left: "%a|<none>%",
+                right: "<none>",
             })
         );
     }
@@ -1654,8 +1736,8 @@ mod tests {
                 Expression::new(text).compile(),
                 Some(Compiled::Compare {
                     operator: expected,
-                    left: sides.0.to_string(),
-                    right: sides.1.to_string(),
+                    left: sides.0,
+                    right: sides.1,
                 }),
                 "{text}",
             );
@@ -1691,16 +1773,10 @@ mod tests {
 
     #[test]
     fn an_expression_splits_around_its_operator() {
-        assert_eq!(
-            split("%ping%>=50", ">="),
-            Some(("%ping%".to_string(), "50".to_string()))
-        );
+        assert_eq!(split("%ping%>=50", ">="), Some(("%ping%", "50")));
         // The percent guard: an operator character inside a placeholder is not
         // the operator.
-        assert_eq!(
-            split("%a%=b", "="),
-            Some(("%a%".to_string(), "b".to_string()))
-        );
+        assert_eq!(split("%a%=b", "="), Some(("%a%", "b")));
         assert_eq!(split("no operator here", ">="), None);
         // An unbalanced `%` swallows the rest, which is why a condition cannot
         // compare against a literal containing one.
@@ -1715,8 +1791,8 @@ mod tests {
                 Expression::new(&text).compile(),
                 Some(Compiled::Compare {
                     operator,
-                    left: "%a%".to_string(),
-                    right: "b".to_string(),
+                    left: "%a%",
+                    right: "b",
                 }),
                 "{text}",
             );
@@ -1730,7 +1806,7 @@ mod tests {
             assert_eq!(
                 Expression::new(text).compile(),
                 Some(Compiled::Permission {
-                    node: "my.node".to_string(),
+                    node: "my.node",
                     held,
                 }),
                 "{text}",
@@ -1741,7 +1817,7 @@ mod tests {
         assert_eq!(
             Expression::new("permission: my.node ").compile(),
             Some(Compiled::Permission {
-                node: "my.node".to_string(),
+                node: "my.node",
                 held: true,
             }),
         );
@@ -1754,7 +1830,7 @@ mod tests {
         assert_eq!(
             Expression::new("!permission:tab.staff").compile(),
             Some(Compiled::Permission {
-                node: "tab.staff".to_string(),
+                node: "tab.staff",
                 held: false,
             }),
         );
@@ -1791,8 +1867,8 @@ mod tests {
                 Expression::new(text).compile(),
                 Some(Compiled::Compare {
                     operator,
-                    left: left.to_string(),
-                    right: right.to_string(),
+                    left,
+                    right,
                 }),
                 "{text}",
             );
@@ -1896,8 +1972,8 @@ mod tests {
             Expression::new("%missing%=").compile(),
             Some(Compiled::Compare {
                 operator: Operator::Equals,
-                left: "%missing%".to_string(),
-                right: String::new(),
+                left: "%missing%",
+                right: "",
             }),
         );
         assert!(Operator::Equals.evaluate("", ""));
@@ -1907,10 +1983,50 @@ mod tests {
     #[test]
     fn a_numeric_side_tolerates_thousands_separators() {
         assert_eq!(number("1,234"), 1234.0);
+        assert_eq!(number("1234"), 1234.0);
         // TAB's behaviour, and the reason a typo cannot silently fail a
         // comparison: an unreadable number is zero, not an error.
         assert_eq!(number("%ping%"), 0.0);
         assert_eq!(number(""), 0.0);
         assert!(number("50") < 100.0);
+    }
+
+    #[test]
+    fn expression_evaluates_literal_and_placeholder_operands() {
+        let config = Config::parse("groups: [admin, default]\n").expect("valid");
+        let view = View {
+            group: Some("admin"),
+            ..View::shared(&config, Clock::start(), None)
+        };
+        assert_eq!(Expression::new("10>=10").test(&view), Some(true));
+        assert_eq!(Expression::new("2>10").test(&view), Some(false));
+        assert_eq!(Expression::new("%group%=admin").test(&view), Some(true));
+        assert_eq!(Expression::new("%group%!=guest").test(&view), Some(true));
+        assert_eq!(Expression::new("1,000>999").test(&view), Some(true));
+    }
+
+    #[test]
+    fn hide_unresolved_and_count_placeholders_handle_edge_cases() {
+        let autohide = vec!["perm_prefix".to_string(), "perm_suffix".to_string()];
+        assert_eq!(hide_unresolved("plain text", &autohide), "plain text");
+        assert_eq!(
+            hide_unresolved("%perm_prefix% %perm_prefix% Steve %perm_suffix%", &autohide),
+            "Steve"
+        );
+        assert_eq!(
+            hide_unresolved("  %perm_prefix% Steve  ", &autohide),
+            " Steve "
+        );
+        assert_eq!(
+            hide_unresolved("%perm_prefix%%perm_suffix% %other%", &autohide),
+            "%other%"
+        );
+        assert_eq!(hide_unresolved("%missing%", &autohide), "%missing%");
+        assert_eq!(count_placeholders("no percents here"), 0);
+        assert_eq!(count_placeholders("50% off %player% and %ping%ms"), 2);
+        assert_eq!(
+            placeholder_names("50% off %player% and %ping%ms"),
+            vec!["player", "ping"]
+        );
     }
 }

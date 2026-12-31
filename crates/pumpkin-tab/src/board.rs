@@ -330,8 +330,9 @@ impl Board {
     /// With nothing to show the private board is given up, so the server's own
     /// scoreboard comes back.
     pub fn show(&mut self, player: &Player, own: Layer, shared: Option<&Arc<Layer>>) {
-        if own.is_empty() && shared.is_none_or(|shared| !shared.has_ours()) {
-            if shared.is_some() {
+        let shared_has_ours = shared.unwrap_or(&self.shared).has_ours();
+        if own.is_empty() && !shared_has_ours {
+            if shared.is_some() || self.is_live() {
                 self.release(player);
             }
             return;
@@ -428,39 +429,82 @@ pub struct Tagged {
     pub player_list: Option<(i32, Right)>,
 }
 
+/// Precomputed name-tag team data so multi-world refreshes avoid recomputing
+/// colours, rules, and team names for every world.
+pub struct PreparedTag<'a> {
+    player: &'a str,
+    team_name: String,
+    team: Team,
+}
+
+/// Builds each tagged player's team entry once before per-world layering.
+pub fn prepare_tags(players: &[Tagged]) -> Vec<PreparedTag<'_>> {
+    players
+        .iter()
+        .filter_map(|player| {
+            let tag = player.tag.as_ref()?;
+            Some(PreparedTag {
+                player: &player.name,
+                team_name: tag_team(&player.name),
+                team: Team {
+                    members: BTreeSet::from([player.name.clone()]),
+                    prefix: Text::Template(tag.prefix.clone()),
+                    suffix: Text::Template(tag.suffix.clone()),
+                    color: name_colour(&tag.color, &tag.prefix),
+                    visibility: visibility(&tag.visibility),
+                    collision: collision(&tag.collision),
+                    // A team of one, but the host still asks it about damage.
+                    friendly_fire: true,
+                    see_invisibles: false,
+                    yields: true,
+                },
+            })
+        })
+        .collect()
+}
+
 /// The layer for viewers in a world whose own teams are `teams`.
 pub fn shared(config: &Config, players: &[Tagged], teams: &BTreeMap<String, Team>) -> Layer {
+    let prepared = prepare_tags(players);
+    shared_prepared(config, players, &prepared, teams)
+}
+
+/// As [`shared`], reusing precomputed name-tag teams across worlds.
+pub fn shared_prepared(
+    config: &Config,
+    players: &[Tagged],
+    prepared: &[PreparedTag<'_>],
+    teams: &BTreeMap<String, Team>,
+) -> Layer {
     let mut layer = Layer {
         teams: teams.clone(),
         ..Layer::default()
     };
-    for player in players {
-        let Some(tag) = &player.tag else { continue };
-        if config.name_tags.override_teams {
-            for team in layer.teams.values_mut() {
-                team.members.remove(&player.name);
+    if !prepared.is_empty() {
+        if teams.is_empty() {
+            for tag in prepared {
+                layer.teams.insert(tag.team_name.clone(), tag.team.clone());
             }
-        } else if teams
-            .values()
-            .any(|team| team.members.contains(&player.name))
-        {
-            continue;
+        } else if config.name_tags.override_teams {
+            let overridden: BTreeSet<&str> = prepared.iter().map(|tag| tag.player).collect();
+            for team in layer.teams.values_mut() {
+                team.members
+                    .retain(|member| !overridden.contains(member.as_str()));
+            }
+            for tag in prepared {
+                layer.teams.insert(tag.team_name.clone(), tag.team.clone());
+            }
+        } else {
+            let taken: BTreeSet<&str> = teams
+                .values()
+                .flat_map(|team| team.members.iter().map(String::as_str))
+                .collect();
+            for tag in prepared {
+                if !taken.contains(tag.player) {
+                    layer.teams.insert(tag.team_name.clone(), tag.team.clone());
+                }
+            }
         }
-        layer.teams.insert(
-            tag_team(&player.name),
-            Team {
-                members: BTreeSet::from([player.name.clone()]),
-                prefix: Text::Template(tag.prefix.clone()),
-                suffix: Text::Template(tag.suffix.clone()),
-                color: name_colour(&tag.color, &tag.prefix),
-                visibility: visibility(&tag.visibility),
-                collision: collision(&tag.collision),
-                // A team of one, but the host still asks it about damage.
-                friendly_fire: true,
-                see_invisibles: false,
-                yields: true,
-            },
-        );
     }
     for (settings, slot, name, value) in [
         (

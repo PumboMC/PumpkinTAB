@@ -522,6 +522,7 @@ impl pumpkin_plugin_api::EventHandler<PlayerJoinEvent> for OnJoin {
     async fn handle(&self, server: Server, joining: EventRef<'_, PlayerJoinEvent>) {
         let Ok(event) = joining.get() else { return };
         let _update = state::UPDATE.lock().await;
+        perms::forget_player(&pumpkin_plugin_api::uuid::to_string(event.player.get_id()));
         state::forget_player(&event.player.get_name());
         tab::drop_stale_bar_member(&server, &event.player).await;
         if let Some(snapshot) = state::snapshot() {
@@ -555,6 +556,7 @@ impl pumpkin_plugin_api::EventHandler<PlayerLeaveEvent> for OnLeave {
         let Ok(event) = event.get() else { return };
         let _update = state::UPDATE.lock().await;
         bedrock::clear(&event.player);
+        perms::forget_player(&pumpkin_plugin_api::uuid::to_string(event.player.get_id()));
         state::forget_player(&event.player.get_name());
     }
 }

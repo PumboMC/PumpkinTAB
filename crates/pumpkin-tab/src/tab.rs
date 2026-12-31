@@ -116,6 +116,14 @@ pub async fn refresh_all(server: &Server, snapshot: &Snapshot) {
     refresh(server, snapshot, &players, true).await;
 }
 
+/// Refreshes one player immediately without forgetting what was already sent.
+///
+/// Used when a player changes their own scoreboard choice so other players are not
+/// refreshed unnecessarily.
+pub async fn refresh_player(server: &Server, snapshot: &Snapshot, player: &Player) {
+    refresh(server, snapshot, &[player], false).await;
+}
+
 /// Refreshes one player who has just connected, so that they do not look at a default
 /// tab list until the next refresh.
 ///
@@ -193,6 +201,9 @@ pub async fn look<'a>(
     snapshot: &'a Snapshot,
     players: &[&'a Player],
 ) -> Vec<Viewer<'a>> {
+    if players.is_empty() {
+        return Vec::new();
+    }
     let mut viewers = Vec::with_capacity(players.len());
     for player in players {
         let uuid = pumpkin_plugin_api::uuid::to_string(player.get_id());
@@ -229,8 +240,8 @@ pub async fn look<'a>(
         });
     }
 
-    let foreign: Vec<&String> = snapshot.plan.foreign.iter().collect();
-    if !foreign.is_empty() && !viewers.is_empty() {
+    if !snapshot.plan.foreign.is_empty() && !viewers.is_empty() {
+        let foreign: Vec<&String> = snapshot.plan.foreign.iter().collect();
         let mut batcher = pie::Batcher::new();
         let line = pie::ask(&foreign);
         for viewer in &viewers {
@@ -524,6 +535,7 @@ fn shared_layers(
         })
         .collect();
 
+    let prepared = board::prepare_tags(&players);
     // Nobody needs a private board, so the worlds' own teams are on screen already.
     let private = config.scoreboard.enabled
         || config.name_tags.enabled
@@ -540,7 +552,7 @@ fn shared_layers(
         } else {
             BTreeMap::new()
         };
-        let layer = board::shared(config, &players, &teams);
+        let layer = board::shared_prepared(config, &players, &prepared, &teams);
         let layer = match last.get(&viewer.world) {
             Some(sent) if **sent == layer => sent.clone(),
             _ => Arc::new(layer),
@@ -653,11 +665,20 @@ pub fn action_bar_choice<'a>(viewer: &Viewer<'a>) -> Option<&'a str> {
 /// Sends every action bar, changed or not: a client fades the text out by itself.
 pub async fn action_bars(server: &Server, snapshot: &Snapshot) {
     let cfg = &snapshot.config.action_bar;
+    if !cfg.enabled || (cfg.text.is_empty() && cfg.designs.is_empty()) {
+        return;
+    }
     let players = server.get_all_players();
     let players: Vec<&Player> = players
         .iter()
-        .filter(|player| cfg.applies_in(&player.get_world().get_name()))
+        .filter(|player| {
+            cfg.applies_in(&player.get_world().get_name())
+                && players::get(&pumpkin_plugin_api::uuid::to_string(player.get_id())).actionbar
+        })
         .collect();
+    if players.is_empty() {
+        return;
+    }
     let viewers = look(server, snapshot, &players).await;
 
     let mut batcher = pie::Batcher::new();
@@ -675,6 +696,9 @@ pub async fn action_bars(server: &Server, snapshot: &Snapshot) {
             true
         })
         .collect();
+    if shown.is_empty() {
+        return;
+    }
     let resolved = batcher.resolve(&snapshot.config.tab_list.autohide).await;
     for (viewer, text) in shown.into_iter().zip(resolved) {
         let text = render::hide_unresolved(&text, &snapshot.config.tab_list.autohide);
